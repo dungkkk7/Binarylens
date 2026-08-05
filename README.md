@@ -6,6 +6,16 @@ BinaryLens is an AI-assisted reverse-engineering plugin for IDA Pro. It uses an 
 
 ![BinaryLens showcase](imgs/showcase.gif)
 
+## Before and after
+
+BinaryLens turns low-level Hex-Rays output into a more readable analysis by adding a function summary, identifying important APIs and helper routines, renaming the function and variables where the model can infer their purpose, and preserving the original control flow for review.
+
+| Before | After |
+| --- | --- |
+| ![Hex-Rays pseudocode before BinaryLens](before.png) | ![Hex-Rays pseudocode after BinaryLens](after.png) |
+
+In this example, an anonymous `sub_402306` routine becomes `TrimStringView`, with the trimming behavior, helper calls, and relevant API context documented directly in the pseudocode view. The generated names and comments are suggestions for the analyst and should still be reviewed before being used as final conclusions.
+
 ## Features
 
 - **Rename all subroutines** — sends the decompiled binary context to the selected model and applies descriptive names to discovered `sub_...` functions. The plugin can run a second pass for functions missed by the first response and displays a final summary.
