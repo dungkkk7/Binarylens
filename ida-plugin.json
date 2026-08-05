@@ -6,7 +6,8 @@
     "categories": ["api-scripting-and-automation", "collaboration-and-productivity", "malware-analysis"],
     "logoPath": ".",
     "description": "An IDA plugin that uses language models to speed up binary analysis.",
-    "idaVersions": "9.1",
+    "idaVersions": "9.3",
     "version": "1.0.1"
   }
 }
+

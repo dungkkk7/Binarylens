@@ -1,10 +1,12 @@
-﻿#include <fstream>
-#include <windows.h>
+#include <fstream>
 #include <thread>
-#include <shlwapi.h>
 #include <string>
 #include <iostream>
 #include <sstream>
+#include <chrono>
+#include <algorithm>
+#include <unistd.h>
+#include <set>
 
 #include "../helper/httplib.h"
 #include "../helper/helper.h"
@@ -17,6 +19,195 @@
 #include <funcs.hpp>
 #include <name.hpp>
 #include <hexrays.hpp>
+#include <xref.hpp>
+#include <bytes.hpp>
+#include <segment.hpp>
+
+std::string GetXrefContext(func_t* func_ptr) {
+    if (!func_ptr) return "";
+    std::string xref_context = "\n=== Cross-Reference & Global Variable Context ===\n";
+
+    // 1. Collect Callers (filtered, non-CRT, truncated intelligently)
+    xref_context += "Callers (Functions that call this function):\n";
+    int caller_cnt = 0;
+    int total_callers = 0;
+
+    for (ea_t ref = get_first_fcref_to(func_ptr->start_ea); ref != BADADDR; ref = get_next_fcref_to(func_ptr->start_ea, ref)) {
+        total_callers++;
+        if (caller_cnt < 10) {
+            func_t* caller_func = get_func(ref);
+            if (caller_func && caller_func->start_ea != func_ptr->start_ea) {
+                qstring cname;
+                get_func_name(&cname, caller_func->start_ea);
+                xref_context += "  - " + std::string(cname.c_str()) + "\n";
+                caller_cnt++;
+            }
+        }
+    }
+    if (total_callers > caller_cnt && caller_cnt > 0) {
+        xref_context += "  (... and " + std::to_string(total_callers - caller_cnt) + " more callers)\n";
+    }
+    if (caller_cnt == 0) {
+        xref_context += "  (None / Root entry point)\n";
+    }
+
+    // 2. Collect Callees (categorized & noise-filtered)
+    xref_context += "\nCallees (User functions & APIs called by this function):\n";
+    std::set<std::string> user_callees;
+    std::set<std::string> api_callees;
+
+    for (ea_t ea = func_ptr->start_ea; ea < func_ptr->end_ea; ea = get_item_end(ea)) {
+        ea_t target = get_first_fcref_from(ea);
+        while (target != BADADDR) {
+            qstring target_name;
+            if (get_name(&target_name, target) > 0) {
+                std::string tname = target_name.c_str();
+                if (qstrncmp(tname.c_str(), "sub_", 4) == 0 || qstrncmp(tname.c_str(), "nullsub_", 8) == 0) {
+                    user_callees.insert(tname);
+                } else if (!ContainsSubstring(tname, "std::") && !ContainsSubstring(tname, "__") && tname != "memcpy" && tname != "memset" && tname != "strlen") {
+                    api_callees.insert(tname);
+                }
+            }
+            target = get_next_fcref_from(ea, target);
+        }
+    }
+
+    if (!user_callees.empty()) {
+        xref_context += "  Internal Subroutines:\n";
+        int cnt = 0;
+        for (const auto& name : user_callees) {
+            if (cnt++ >= 10) break;
+            xref_context += "    - " + name + "\n";
+        }
+    }
+    if (!api_callees.empty()) {
+        xref_context += "  Key APIs & Libraries:\n";
+        int cnt = 0;
+        for (const auto& name : api_callees) {
+            if (cnt++ >= 15) break;
+            xref_context += "    - " + name + "\n";
+        }
+    }
+    if (user_callees.empty() && api_callees.empty()) {
+        xref_context += "  (None / Leaf function)\n";
+    }
+
+    // 3. Collect Global Variables & Their Cross-References Across Binary
+    xref_context += "\nGlobal Data Symbols & Usage in Other Functions:\n";
+    std::set<ea_t> global_eas;
+
+    for (ea_t ea = func_ptr->start_ea; ea < func_ptr->end_ea; ea = get_item_end(ea)) {
+        ea_t dref = get_first_dref_from(ea);
+        while (dref != BADADDR) {
+            if (dref < func_ptr->start_ea || dref >= func_ptr->end_ea) {
+                segment_t* seg = getseg(dref);
+                if (seg && (seg->type == SEG_DATA || seg->type == SEG_BSS)) {
+                    global_eas.insert(dref);
+                }
+            }
+            dref = get_next_dref_from(ea, dref);
+        }
+    }
+
+    if (global_eas.empty()) {
+        xref_context += "  (No global data variables referenced)\n";
+    } else {
+        int g_cnt = 0;
+        for (ea_t gea : global_eas) {
+            if (g_cnt++ >= 8) break;
+            qstring gname;
+            get_name(&gname, gea);
+            std::string s_gname = gname.c_str();
+
+            std::set<std::string> other_funcs;
+            for (ea_t ref = get_first_dref_to(gea); ref != BADADDR && other_funcs.size() < 5; ref = get_next_dref_to(gea, ref)) {
+                func_t* other_func = get_func(ref);
+                if (other_func && other_func->start_ea != func_ptr->start_ea) {
+                    qstring ofname;
+                    get_func_name(&ofname, other_func->start_ea);
+                    other_funcs.insert(ofname.c_str());
+                }
+            }
+
+            std::ostringstream ss;
+            ss << std::hex << gea;
+            xref_context += "  - " + s_gname + " (0x" + ss.str() + ")";
+            if (!other_funcs.empty()) {
+                xref_context += " -> Also accessed by: [";
+                bool first = true;
+                for (const auto& fn : other_funcs) {
+                    if (!first) xref_context += ", ";
+                    xref_context += fn;
+                    first = false;
+                }
+                xref_context += "]";
+            }
+            xref_context += "\n";
+        }
+    }
+
+    return xref_context;
+}
+
+std::string GetCalleeDecompiledCode(func_t* func_ptr, int max_callees = 8) {
+    if (!func_ptr) return "";
+    std::string callee_code_block;
+    std::set<ea_t> processed_callees;
+    int count = 0;
+
+    for (ea_t ea = func_ptr->start_ea; ea < func_ptr->end_ea; ea = get_item_end(ea)) {
+        ea_t target = get_first_fcref_from(ea);
+        while (target != BADADDR) {
+            func_t* callee = get_func(target);
+            if (callee && callee->start_ea != func_ptr->start_ea && processed_callees.find(callee->start_ea) == processed_callees.end()) {
+                processed_callees.insert(callee->start_ea);
+
+                qstring callee_name;
+                get_func_name(&callee_name, callee->start_ea);
+                std::string s_cname = callee_name.c_str();
+
+                // Only decompile user subroutines or non-imported internal functions
+                if (qstrncmp(s_cname.c_str(), "sub_", 4) == 0 || (callee->flags & FUNC_LIB) == 0) {
+                    hexrays_failure_t hf;
+                    cfuncptr_t cfunc = decompile(callee, &hf, 0);
+                    if (cfunc) {
+                        const strvec_t& pseudocode = cfunc->get_pseudocode();
+                        if (!pseudocode.empty()) {
+                            std::ostringstream ss;
+                            ss << std::hex << callee->start_ea;
+                            callee_code_block += "\n// ================================================================================\n";
+                            callee_code_block += "// DECOMPILED CODE OF CALLEE SUBROUTINE: " + s_cname + " (0x" + ss.str() + ")\n";
+                            callee_code_block += "// ================================================================================\n";
+                            for (const simpleline_t& line : pseudocode) {
+                                qstring clean_line = line.line;
+                                tag_remove(&clean_line);
+                                callee_code_block += clean_line.c_str();
+                                callee_code_block += "\n";
+                            }
+                            count++;
+                            if (count >= max_callees) break;
+                        }
+                    }
+                }
+            }
+            target = get_next_fcref_from(ea, target);
+        }
+        if (count >= max_callees) break;
+    }
+
+    if (!callee_code_block.empty()) {
+        std::string header = "\n\n================================================================================\n";
+        header += "=== FULL DECOMPILED C CODE OF CALLED CHILD SUBROUTINES (CALLEES) ===\n";
+        header += "================================================================================\n";
+        return header + callee_code_block;
+    }
+
+    return "";
+}
+
+
+
+
 
 bool sub_rename_end = true;
 bool var_rename_end = true;
@@ -164,26 +355,18 @@ bool RenameSubsFromFile(std::string& renamed_funcs_path, int* renamed_sub_count)
             continue;
         }
 
-        char renamed_sub[256] = { 0 };
-        DWORD ReadConfig = GetPrivateProfileStringA(
-            "RenamedFunctions",
-            func_name.c_str(),
-            "",
-            renamed_sub,
-            sizeof(renamed_sub),
-            renamed_funcs_path.c_str()
-        );
+        std::string renamed_sub = ReadIniValue(renamed_funcs_path, "RenamedFunctions", func_name.c_str());
 
-        if (!ReadConfig) {
+        if (renamed_sub.empty()) {
             LogMessage(LOG_PATH, 0, "WARNING: Function not found in response, skiping it: (%s)\n", func_name.c_str());
             continue;
         }
 
-        if (!set_name(cur_func->start_ea, renamed_sub, SN_NOWARN | SN_FORCE)) {
-            LogMessage(LOG_PATH, 1, "[BinaryLens] WARNING: Failed to rename (%s) to (%s)\n", func_name.c_str(), renamed_sub);
+        if (!set_name(cur_func->start_ea, renamed_sub.c_str(), SN_NOWARN | SN_FORCE)) {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] WARNING: Failed to rename (%s) to (%s)\n", func_name.c_str(), renamed_sub.c_str());
         }
         else {
-            LogMessage(LOG_PATH, 0, "Renamed (%s) to (%s)\n", func_name.c_str(), renamed_sub);
+            LogMessage(LOG_PATH, 0, "Renamed (%s) to (%s)\n", func_name.c_str(), renamed_sub.c_str());
             (*renamed_sub_count)++;
         }
     }
@@ -214,17 +397,9 @@ bool RenameVariablesFromFile(std::string renamed_vars_path, VarRenameContext ren
         std::string var_name = lvar->name.c_str();
         LogMessage(LOG_PATH, 0, "Processing var: (%s)\n", var_name.c_str());
 
-        char renamed_var[256] = { 0 };
-        DWORD ReadConfig = GetPrivateProfileStringA(
-            "RenamedLocals",
-            var_name.c_str(),
-            "",
-            renamed_var,
-            sizeof(renamed_var),
-            renamed_vars_path.c_str()
-        );
+        std::string renamed_var = ReadIniValue(renamed_vars_path, "RenamedLocals", var_name);
 
-        if (!ReadConfig) {
+        if (renamed_var.empty()) {
             LogMessage(LOG_PATH, 0, "WARNING: Var not found in response, skipping it: (%s)\n", lvar->name.c_str());
             continue;
         }
@@ -234,11 +409,11 @@ bool RenameVariablesFromFile(std::string renamed_vars_path, VarRenameContext ren
             continue;
         }
 
-        if (!(vdui->rename_lvar(lvar, renamed_var, true))) {
-            LogMessage(LOG_PATH, 1, "[BinaryLens] WARNING: Failed to rename (%s) to (%s)\n", var_name.c_str(), renamed_var);
+        if (!(vdui->rename_lvar(lvar, renamed_var.c_str(), true))) {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] WARNING: Failed to rename (%s) to (%s)\n", var_name.c_str(), renamed_var.c_str());
         }
         else {
-            LogMessage(LOG_PATH, 0, "Renamed (%s) to (%s)\n", var_name.c_str(), renamed_var);
+            LogMessage(LOG_PATH, 0, "Renamed (%s) to (%s)\n", var_name.c_str(), renamed_var.c_str());
             (*renamed_var_count)++;
         }
 
@@ -257,27 +432,16 @@ public:
     std::string model_response;
 
     ssize_t execute() override {
-        char temp_dir[MAX_PATH];
-        char temp_file_path[MAX_PATH];
         static std::string bin_summary;
 
-        if (GetTempPathA(MAX_PATH, temp_dir) == 0) {
-            LogMessage(LOG_PATH, 3, "ERROR: GetTempPathA failed: %ld\n", GetLastError());
+        std::string renamed_subs_path = GetTempFilePath("sub");
+        if (renamed_subs_path.empty()) {
+            LogMessage(LOG_PATH, 3, "ERROR: GetTempFilePath failed\n");
             sub_ren_pass_count = 0;
             bin_summary.clear();
             sub_rename_end = true;
             return 1;
         }
-
-        if (GetTempFileNameA(temp_dir, "sub", 0, temp_file_path) == 0) {
-            LogMessage(LOG_PATH, 3, "ERROR: GetTempFileNameA failed: %ld\n", GetLastError());
-            sub_ren_pass_count = 0;
-            bin_summary.clear();
-            sub_rename_end = true;
-            return 1;
-        }
-
-        std::string renamed_subs_path = temp_file_path;
 
         // Save the server response to a temp file so it can be read without parsing
         if (!SaveFileContent(renamed_subs_path, model_response)) {
@@ -298,8 +462,8 @@ public:
             return 1;
         }
 
-        char buffer[1024] = { 0 };
-        if (!GetPrivateProfileStringA("BinaryInfo", "summary", "", buffer, sizeof(buffer), renamed_subs_path.c_str())) {
+        std::string summary_val = ReadIniValue(renamed_subs_path, "BinaryInfo", "summary");
+        if (summary_val.empty()) {
             LogMessage(LOG_PATH, 3, "Failed to get binary summary! Possible an unexpected server failure.\n");
             sub_ren_pass_count = 0;
             bin_summary.clear();
@@ -309,7 +473,7 @@ public:
         }
 
         if (sub_ren_pass_count == 1) {
-            bin_summary = buffer;
+            bin_summary = summary_val;
         }
 
         // Retry renaming one more time if there are still subs left. The models sometimes miss a few subs.
@@ -317,17 +481,17 @@ public:
             if (IsSubPresentInBin()) {
                 LogMessage(LOG_PATH, 1, "Starting second pass to rename remaining functions...\n");
                 RenameAllSubs();
-                DeleteFileA(temp_file_path);
+                DeleteTempFile(renamed_subs_path);
                 return 0;
             }
         }
 
-        std::string renamed_count = "Successfully renamed " + std::to_string(renamed_sub_count) + " subrutines.\n\n";
-        std::string final_summary = renamed_count + "Binary Analysis Summary:\n\n" + std::string(bin_summary) + "\n";
+        std::string renamed_count = "Successfully renamed " + std::to_string(renamed_sub_count) + " subroutines.\n\n";
+        std::string final_summary = renamed_count + "Binary Analysis Summary:\n\n" + bin_summary + "\n";
 
         LogMessage(LOG_PATH, 2, WrapText(final_summary, 120).c_str());
 
-        DeleteFileA(temp_file_path);
+        DeleteTempFile(renamed_subs_path);
 
         sub_ren_pass_count = 0;
         bin_summary.clear();
@@ -384,18 +548,18 @@ bool RenameAllSubs() {
         std::string api_key;
         std::string model_to_use;
 
-        if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use)) {
-            ThreadLogMessage(LOG_PATH, 3, "Please select a model in order to proceed with the subroutine renaming."
-                "\n\nYou can do this by navigating to Edit/BinaryLens/Select Model.\n"
-            );
-            sub_rename_end = true;
-            sub_ren_pass_count = 0;
-            return;
+        if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use) || model_to_use.empty()) {
+            model_to_use = "ag/gemini-3-flash-agent";
+            WriteRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use.c_str());
         }
 
         ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Using model: %s\n", model_to_use.c_str());
 
-        if (ContainsSubstring(model_to_use, "gemini")) {
+        if (ContainsSubstring(model_to_use, "ag/gemini-3-flash-agent") || ContainsSubstring(model_to_use, "localhost") || ContainsSubstring(model_to_use, "20128")) {
+            // Local model ag/gemini-3-flash-agent does not require API key
+            ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "local_api_key", api_key);
+        }
+        else if (ContainsSubstring(model_to_use, "gemini")) {
             if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "gemini_api_key", api_key)) {
                 ThreadLogMessage(LOG_PATH, 3,
                     "API key not found for the selected model (Gemini). Please set it before proceeding."
@@ -428,19 +592,9 @@ bool RenameAllSubs() {
                 return;
             }
         }
-        else {
-            ThreadLogMessage(LOG_PATH, 3, "Unsupported model: %s\n", model_to_use.c_str());
-            sub_rename_end = true;
-            sub_ren_pass_count = 0;
-            return;
-        }
 
-        LARGE_INTEGER freq, start, stop;
-        QueryPerformanceFrequency(&freq);
-
-        QueryPerformanceCounter(&start);
+        auto start = std::chrono::high_resolution_clock::now();
         ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Waiting for model response...\n");
-
 
         std::string model_request = "User message: \n" + message + "\n\nDecompiled Functions:\n" + subs;
 
@@ -460,10 +614,9 @@ bool RenameAllSubs() {
         ThreadLogMessage(LOG_PATH, 0, "%s\n", model_response.c_str());
         ThreadLogMessage(LOG_PATH, 0, "====================\n\n");
 
-        QueryPerformanceCounter(&stop);
-        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Model response received "
-            "(took %.2f sec)\n", REACTION_TIME(stop, start, freq)
-        );
+        auto stop = std::chrono::high_resolution_clock::now();
+        double duration = std::chrono::duration<double>(stop - start).count();
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Model response received (took %.2f sec)\n", duration);
 
         RenameSubs RenameSubs;
         RenameSubs.model_response = std::move(model_response);
@@ -483,22 +636,12 @@ public:
     VarRenameContext rename_context;
 
     ssize_t execute() override {
-        char temp_dir[MAX_PATH];
-        char temp_file_path[MAX_PATH];
-
-        if (GetTempPathA(MAX_PATH, temp_dir) == 0) {
-            LogMessage(LOG_PATH, 3, "ERROR: GetTempPathA failed: %ld\n", GetLastError());
+        std::string renamed_vars_path = GetTempFilePath("var");
+        if (renamed_vars_path.empty()) {
+            LogMessage(LOG_PATH, 3, "ERROR: GetTempFilePath failed\n");
             var_rename_end = true;
             return false;
         }
-
-        if (GetTempFileNameA(temp_dir, "var", 0, temp_file_path) == 0) {
-            LogMessage(LOG_PATH, 3, "ERROR: GetTempFileNameA failed: %ld\n", GetLastError());
-            var_rename_end = true;
-            return false;
-        }
-
-        std::string renamed_vars_path = temp_file_path;
 
         // Save the server response to a temp file so it can be read without parsing
         if (!SaveFileContent(renamed_vars_path, rename_context.model_response)) {
@@ -512,19 +655,27 @@ public:
             RenameVariablesFromFile(renamed_vars_path, rename_context, &renamed_var_count);
         }
 
-        LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully renamed %d variables.\n", renamed_var_count);
+        LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully renamed %d local variables.\n", renamed_var_count);
 
-        char buffer[1024] = { 0 };
-        if (!GetPrivateProfileStringA("FunctionInfo", "summary", "", buffer, sizeof(buffer), renamed_vars_path.c_str())) {
-            LogMessage(LOG_PATH, 3, "ERROR: Failed to get function summary! Possible an unexpected server failure.\n");
-            var_rename_end = true;
-            return false;
+        // Rename global data variables
+        auto renamed_globals = ReadIniSection(renamed_vars_path, "RenamedGlobals");
+        int renamed_global_count = 0;
+        for (const auto& kv : renamed_globals) {
+            const std::string& old_global_name = kv.first;
+            const std::string& new_global_name = kv.second;
+
+            ea_t global_ea = get_name_ea(BADADDR, old_global_name.c_str());
+            if (global_ea != BADADDR) {
+                if (set_name(global_ea, new_global_name.c_str(), SN_NOWARN | SN_FORCE)) {
+                    LogMessage(LOG_PATH, 0, "Renamed global symbol (%s) to (%s)\n", old_global_name.c_str(), new_global_name.c_str());
+                    renamed_global_count++;
+                }
+            }
+        }
+        if (renamed_global_count > 0) {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully renamed %d global data variables.\n", renamed_global_count);
         }
 
-        std::string summary =
-            "----- Function Analysis Summary: -----\n\n" +
-            std::string(WrapText(buffer, 80)) +
-            "\n----------------------------------------\n";
 
         func_t* func = get_func(rename_context.func_ea);
         if (!func) {
@@ -533,17 +684,73 @@ public:
             return false;
         }
 
-        if (!set_func_cmt(func, summary.c_str(), false)) {  // Use true for repeatable comment
-            LogMessage(LOG_PATH, 3, "ERROR: set_func_cmt failed\n");
+        // Rename the function itself if a new name was suggested by model
+        std::string new_func_name = ReadIniValue(renamed_vars_path, "FunctionInfo", "name");
+        if (!new_func_name.empty()) {
+            qstring cur_fname;
+            get_func_name(&cur_fname, func->start_ea);
+            if (set_name(func->start_ea, new_func_name.c_str(), SN_NOWARN | SN_FORCE)) {
+                LogMessage(LOG_PATH, 1, "[BinaryLens] Renamed function (%s) -> (%s)\n", cur_fname.c_str(), new_func_name.c_str());
+            }
+        }
+
+        std::string summary_val = ReadIniValue(renamed_vars_path, "FunctionInfo", "summary");
+        auto api_explanations = ReadIniSection(renamed_vars_path, "ApiAndAlgorithmExplanations");
+
+
+        if (summary_val.empty() && api_explanations.empty()) {
+            LogMessage(LOG_PATH, 3, "ERROR: Failed to get function analysis summary or API explanations!\n");
             var_rename_end = true;
             return false;
+        }
+
+        std::string summary = "================================================================================\n";
+        summary += "FUNCTION ANALYSIS SUMMARY:\n" + WrapText(summary_val, 80) + "\n\n";
+
+        if (!api_explanations.empty()) {
+            summary += "KEY APIS, LIBRARIES & ALGORITHMS:\n";
+            for (const auto& kv : api_explanations) {
+                summary += "• " + kv.first + ": " + WrapText(kv.second, 76) + "\n";
+            }
+            summary += "\n";
+        }
+        summary += "================================================================================\n";
+
+        set_func_cmt(func, summary.c_str(), false);
+
+        // Set inline comments at matching instruction EAs
+        if (!api_explanations.empty()) {
+            int inline_cmt_count = 0;
+            for (const auto& kv : api_explanations) {
+                const std::string& item_name = kv.first;
+                const std::string& explanation = kv.second;
+                std::string cmt = item_name + ": " + explanation;
+
+                for (ea_t ea = func->start_ea; ea < func->end_ea; ea = get_item_end(ea)) {
+                    ea_t target = get_first_fcref_from(ea);
+                    if (target == BADADDR) {
+                        target = get_first_dref_from(ea);
+                    }
+                    if (target != BADADDR) {
+                        qstring qtarget_name;
+                        if (get_name(&qtarget_name, target) > 0) {
+                            std::string tname = qtarget_name.c_str();
+                            if (ContainsSubstring(tname, item_name) || ContainsSubstring(item_name, tname)) {
+                                set_cmt(ea, cmt.c_str(), false);
+                                inline_cmt_count++;
+                            }
+                        }
+                    }
+                }
+            }
+            LogMessage(LOG_PATH, 1, "[BinaryLens] Added %d inline comments for APIs/algorithms.\n", inline_cmt_count);
         }
 
         // Refresh pseudocode view
         vdui_t* vdui = open_pseudocode(func->start_ea, OPF_REUSE);
         if (vdui) vdui->refresh_view(true);
 
-        LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully set the function summary comment.\n", renamed_var_count);
+        LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully set function comments & API/algorithm annotations.\n");
 
         // check if the funcs name starts with sub_
         qstring func_name;
@@ -554,7 +761,7 @@ public:
             );
         }
 
-        DeleteFileA(renamed_vars_path.c_str());
+        DeleteTempFile(renamed_vars_path);
         var_rename_end = true;
         return 0;
     }
@@ -597,23 +804,28 @@ bool RenameVariables(TWidget* t_widget) {
     }
 
     ea_t func_ea = vdui->cfunc->entry_ea;
+    func_t* func_ptr = get_func(func_ea);
+    func += GetXrefContext(func_ptr);
+    func += GetCalleeDecompiledCode(func_ptr);
 
     // Send the HTTP request in a thread to avoid freezing IDA
     std::thread([func = std::move(func), func_ea, rename_vars]() {
+
+
         std::string api_key;
         std::string model_to_use;
 
-        if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use)) {
-            ThreadLogMessage(LOG_PATH, 3, "Please select a model in order to proceed with the variable renaming."
-                "\n\nYou can do this by navigating to Edit/BinaryLens/Select Model.\n"
-            );
-            var_rename_end = true;
-            return;
+        if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use) || model_to_use.empty()) {
+            model_to_use = "ag/gemini-3-flash-agent";
+            WriteRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use.c_str());
         }
 
         ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Using model: %s\n", model_to_use.c_str());
 
-        if (ContainsSubstring(model_to_use, "gemini")) {
+        if (ContainsSubstring(model_to_use, "ag/gemini-3-flash-agent") || ContainsSubstring(model_to_use, "localhost") || ContainsSubstring(model_to_use, "20128")) {
+            ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "local_api_key", api_key);
+        }
+        else if (ContainsSubstring(model_to_use, "gemini")) {
             if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "gemini_api_key", api_key)) {
                 ThreadLogMessage(LOG_PATH, 3, "API key not found for the selected model (Gemini). Please set it before proceeding."
                     "\n\nYou can do this by navigating to Edit/BinaryLens/Select Model/Gemini/Set API key.\n"
@@ -640,16 +852,8 @@ bool RenameVariables(TWidget* t_widget) {
                 return;
             }
         }
-        else {
-            ThreadLogMessage(LOG_PATH, 3, "Unsupported model: %s\n", model_to_use.c_str());
-            var_rename_end = true;
-            return;
-        }
 
-        LARGE_INTEGER freq, start, stop;
-        QueryPerformanceFrequency(&freq);
-
-        QueryPerformanceCounter(&start);
+        auto start = std::chrono::high_resolution_clock::now();
         ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Waiting for model response...\n");
 
         ThreadLogMessage(LOG_PATH, 0, "\n========== Model Request: ==========\n");
@@ -667,8 +871,9 @@ bool RenameVariables(TWidget* t_widget) {
         ThreadLogMessage(LOG_PATH, 0, "%s\n", model_response.c_str());
         ThreadLogMessage(LOG_PATH, 0, "====================\n\n");
 
-        QueryPerformanceCounter(&stop);
-        ThreadLogMessage(LOG_PATH, true, "[BinaryLens] Model response received (took %.2f sec)\n", REACTION_TIME(stop, start, freq));
+        auto stop = std::chrono::high_resolution_clock::now();
+        double duration = std::chrono::duration<double>(stop - start).count();
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Model response received (took %.2f sec)\n", duration);
 
         VarRenameContext rename_context;
         rename_context.func_ea = func_ea;
@@ -680,6 +885,128 @@ bool RenameVariables(TWidget* t_widget) {
 
         execute_sync(RenameVars, MFF_WRITE);
         }).detach();
+
+    return true;
+}
+
+class DisplayQuestionAnswer : public exec_request_t {
+public:
+    std::string question;
+    std::string answer;
+
+    ssize_t execute() override {
+        std::string header = "=== BinaryLens AI Response ===\n\nQuestion:\n" + question + "\n\nAnswer:\n\n" + answer;
+        
+        LogMessage(LOG_PATH, 1, "\n==================== Q&A ====================\nQuestion: %s\n\nAnswer:\n%s\n=============================================\n", question.c_str(), answer.c_str());
+
+        info("%s", WrapText(header, 100).c_str());
+
+        return 0;
+    }
+};
+
+bool AskFunctionQuestion(TWidget* t_widget) {
+    if (!t_widget) {
+        t_widget = get_current_widget();
+    }
+    vdui_t* vdui = (t_widget != nullptr) ? get_widget_vdui(t_widget) : nullptr;
+    if (!vdui || !vdui->cfunc) {
+        LogMessage(LOG_PATH, 3, "Please open a Pseudocode (Hex-Rays) window to ask questions about a function.\n");
+        return false;
+    }
+
+    static qstring user_question;
+    size_t max_size = 1000;
+    if (!ask_text(
+        &user_question,
+        max_size,
+        nullptr,
+        "Enter your question about this decompiled function (e.g., 'Hàm này giải mã data thế nào?', 'API này dùng làm gì?'):"
+    )) {
+        return false;
+    }
+
+    std::string question_str = user_question.c_str();
+    TrimStr(question_str);
+    if (question_str.empty()) {
+        return false;
+    }
+
+    const strvec_t& pseudocode = vdui->cfunc->get_pseudocode();
+    if (pseudocode.empty()) {
+        LogMessage(LOG_PATH, 3, "ERROR: No pseudocode available for function\n");
+        return false;
+    }
+
+    std::string func_code;
+    for (const simpleline_t& line : pseudocode) {
+        qstring clean_line = line.line;
+        tag_remove(&clean_line);
+        func_code += clean_line.c_str();
+        func_code += "\n";
+    }
+
+    ea_t func_ea = vdui->cfunc->entry_ea;
+    func_t* func_ptr = get_func(func_ea);
+    func_code += GetXrefContext(func_ptr);
+    func_code += GetCalleeDecompiledCode(func_ptr);
+
+    qstring func_name_q;
+    get_func_name(&func_name_q, func_ea);
+    std::string func_name = func_name_q.c_str();
+
+
+
+    LogMessage(LOG_PATH, 1, "[BinaryLens] Asking question about function (%s): '%s'...\n", func_name.c_str(), question_str.c_str());
+
+    std::thread([func_code = std::move(func_code), question_str, func_name]() {
+        std::string api_key;
+        std::string model_to_use;
+
+        if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use) || model_to_use.empty()) {
+            model_to_use = "ag/gemini-3-flash-agent";
+            WriteRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use.c_str());
+        }
+
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Using model: %s\n", model_to_use.c_str());
+
+        if (ContainsSubstring(model_to_use, "ag/gemini-3-flash-agent") || ContainsSubstring(model_to_use, "localhost") || ContainsSubstring(model_to_use, "20128")) {
+            ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "local_api_key", api_key);
+        }
+        else if (ContainsSubstring(model_to_use, "gemini")) {
+            if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "gemini_api_key", api_key)) {
+                ThreadLogMessage(LOG_PATH, 3, "API key not found for Gemini.\n");
+                return;
+            }
+        }
+        else if (ContainsSubstring(model_to_use, "deepseek")) {
+            if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "deepseek_api_key", api_key)) {
+                ThreadLogMessage(LOG_PATH, 3, "API key not found for Deepseek.\n");
+                return;
+            }
+        }
+        else if (ContainsSubstring(model_to_use, "gpt")) {
+            if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "openai_api_key", api_key)) {
+                ThreadLogMessage(LOG_PATH, 3, "API key not found for OpenAI.\n");
+                return;
+            }
+        }
+
+        std::string model_prompt = "User Question about function " + func_name + ":\n" + question_str + "\n\nDecompiled Code:\n" + func_code;
+
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Waiting for model response...\n");
+
+        std::string model_response = GetResponseFromModel(model_to_use, api_key, ASK_FUNC_SYS_PROMPT, model_prompt);
+        if (model_response.empty()) {
+            return;
+        }
+
+        DisplayQuestionAnswer req;
+        req.question = question_str;
+        req.answer = std::move(model_response);
+
+        execute_sync(req, MFF_WRITE);
+    }).detach();
 
     return true;
 }

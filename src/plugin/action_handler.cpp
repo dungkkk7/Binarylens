@@ -1,7 +1,5 @@
 #include <fstream>
-#include <windows.h>
 #include <thread>
-#include <shlwapi.h>
 #include <string>
 #include <iostream>
 #include <sstream>
@@ -34,9 +32,13 @@ bool HandleAnalysisActions(const char* action_name) {
         }
     }
 
+    if (strcmp(action_name, "ask_question") == 0) {
+        AskFunctionQuestion(widget);
+    }
+
     if (strcmp(action_name, "about") == 0) {
         info("BinaryLens - an IDA plugin that uses language models to speed up binary analysis."
-            "\n\nFind more info at github.com/Berk000x/BinaryLens.\n\nv1.0.1\n"
+            "\n\nFind more info at github.com/dungkkk7/Binarylens.\n\nv1.0.1 (Linux IDA 9.3 Pro edition)\n"
         );
     }
 
@@ -104,8 +106,26 @@ const action_desc_t rename_subs_action = ACTION_DESC_LITERAL(
 
 const action_desc_t rename_vars_action = ACTION_DESC_LITERAL(
     "BinaryLens:rename_vars",
-    "Rename variables",
+    "Rename variables & Annotate APIs",
     &analysis_handler,
+    nullptr,
+    nullptr,
+    -1
+);
+
+const action_desc_t ask_question_action = ACTION_DESC_LITERAL(
+    "BinaryLens:ask_question",
+    "Ask custom question about function...",
+    &analysis_handler,
+    nullptr,
+    nullptr,
+    -1
+);
+
+const action_desc_t ag_gemini_3_flash_agent_action = ACTION_DESC_LITERAL(
+    "BinaryLens:ag/gemini-3-flash-agent",
+    "ag/gemini-3-flash-agent (Local http://localhost:20128/v1)",
+    &model_handler,
     nullptr,
     nullptr,
     -1
@@ -179,10 +199,9 @@ ssize_t idaapi WidgetPopupCallback(void* user_data, int notification_code, va_li
         TWidget* t_widget = va_arg(va, TWidget*);
         TPopupMenu* popup = va_arg(va, TPopupMenu*);
         if (get_widget_type(t_widget) == BWN_PSEUDOCODE) {
-            ea_t current_ea = get_widget_vdui(t_widget)->cfunc->entry_ea;
-
             widget = t_widget;
 
+            attach_action_to_popup(t_widget, popup, "BinaryLens:ask_question", "BinaryLens/", SETMENU_APP);
             attach_action_to_popup(t_widget, popup, "BinaryLens:rename_vars", "BinaryLens/", SETMENU_APP);
         }
     }
@@ -190,21 +209,27 @@ ssize_t idaapi WidgetPopupCallback(void* user_data, int notification_code, va_li
 }
 
 plugmod_t* idaapi init() {
-    SetConsoleOutputCP(CP_UTF8);
-    DeleteFileA("BinaryLensLog.txt");
+    DeleteTempFile(LOG_PATH);
 
-    if (!register_action(rename_subs_action)   ||
-        !register_action(rename_vars_action)   ||
-        !register_action(about_action)         ||
-        !register_action(gemini_25_pro_action) ||
-        !register_action(deepseek_chat_action) ||
-        !register_action(gpt_5_action)         ||
-        !register_action(gemini_api_action)    ||
-        !register_action(deepseek_api_action)  ||
+    if (!register_action(rename_subs_action)               ||
+        !register_action(rename_vars_action)               ||
+        !register_action(ask_question_action)              ||
+        !register_action(about_action)                     ||
+        !register_action(ag_gemini_3_flash_agent_action)   ||
+        !register_action(gemini_25_pro_action)             ||
+        !register_action(deepseek_chat_action)             ||
+        !register_action(gpt_5_action)                     ||
+        !register_action(gemini_api_action)                ||
+        !register_action(deepseek_api_action)              ||
         !register_action(openai_api_action)) {
 
         LogMessage(LOG_PATH, true, "[BinaryLens] ERROR: Failed to register actions.\n");
         return PLUGIN_SKIP;
+    }
+
+    std::string model_to_use;
+    if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use)) {
+        WriteRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", "ag/gemini-3-flash-agent");
     }
 
     // Create submenu in Edit menu
@@ -214,8 +239,11 @@ plugmod_t* idaapi init() {
     }
 
     // Attach options to edit menu
+    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:ask_question", SETMENU_APP);
+    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:rename_vars", SETMENU_APP);
     attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:rename_subs", SETMENU_APP);
 
+    attach_action_to_menu("Edit/" ACTION_NAME "/Select model/", "BinaryLens:ag/gemini-3-flash-agent", SETMENU_APP);
     attach_action_to_menu("Edit/" ACTION_NAME "/Select model/Gemini/", "BinaryLens:gemini-2.5-pro", SETMENU_APP);
     attach_action_to_menu("Edit/" ACTION_NAME "/Select model/Gemini/", "BinaryLens:gemini_api_key", SETMENU_APP);
 
@@ -238,6 +266,8 @@ void idaapi term() {
 
     unregister_action("BinaryLens:rename_subs");
     unregister_action("BinaryLens:rename_vars");
+    unregister_action("BinaryLens:ask_question");
+    unregister_action("BinaryLens:ag/gemini-3-flash-agent");
     unregister_action("BinaryLens:gemini-2.5-pro");
     unregister_action("BinaryLens:gemini_api_key");
     unregister_action("BinaryLens:deepseek-chat");
@@ -248,5 +278,27 @@ void idaapi term() {
 }
 
 bool idaapi run(size_t) {
+    int choice = ask_buttons(
+        "~R~ename All Subroutines",
+        "~V~ariables & Annotate",
+        "~A~sk Custom Question",
+        ASKBTN_YES,
+        "BinaryLens - Select Analysis Mode:\n\nChoose an analysis action to execute:"
+    );
+
+    if (choice == ASKBTN_YES) {
+        if (sub_rename_end) {
+            RenameAllSubs();
+        }
+    }
+    else if (choice == ASKBTN_NO) {
+        if (var_rename_end) {
+            RenameVariables(widget);
+        }
+    }
+    else if (choice == ASKBTN_CANCEL) {
+        AskFunctionQuestion(widget);
+    }
+
     return true;
 }

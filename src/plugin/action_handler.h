@@ -1,4 +1,3 @@
-#include <windows.h>
 #include <iostream>
 
 #include <ida.hpp>
@@ -8,4 +7,4 @@
 
 plugmod_t* idaapi init();
 bool idaapi run(size_t);
-void idaapi term();
+void idaapi term();
