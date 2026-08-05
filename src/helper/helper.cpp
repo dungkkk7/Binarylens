@@ -1,10 +1,15 @@
 #include <fstream>
-#include <windows.h>
 #include <thread>
-#include <shlwapi.h>
 #include <string>
 #include <iostream>
 #include <sstream>
+#include <chrono>
+#include <algorithm>
+#include <cctype>
+#include <unistd.h>
+#include <cstdlib>
+#include <cstring>
+#include <cstdarg>
 
 #include "httplib.h"
 #include "json.hpp"
@@ -17,8 +22,87 @@
 #include <funcs.hpp>
 #include <name.hpp>
 #include <hexrays.hpp>
+#include <registry.hpp>
 
-#pragma comment(lib, "Advapi32.lib")
+std::string GetTempFilePath(const char* prefix) {
+    char tpath[256];
+    qsnprintf(tpath, sizeof(tpath), "/tmp/binarylens_%s_XXXXXX", prefix ? prefix : "tmp");
+    int fd = mkstemp(tpath);
+    if (fd != -1) {
+        close(fd);
+        return std::string(tpath);
+    }
+    return std::string("/tmp/binarylens_") + (prefix ? prefix : "tmp") + ".tmp";
+}
+
+void DeleteTempFile(const std::string& filepath) {
+    if (!filepath.empty()) {
+        unlink(filepath.c_str());
+    }
+}
+
+std::string ReadIniValue(const std::string& filepath, const std::string& section, const std::string& key, const std::string& default_value) {
+    std::ifstream file(filepath);
+    if (!file.is_open()) return default_value;
+    std::string line;
+    std::string current_section;
+    std::string target_section = "[" + section + "]";
+
+    while (std::getline(file, line)) {
+        TrimStr(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            current_section = line;
+            continue;
+        }
+        if (current_section == target_section) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                std::string k = line.substr(0, eq);
+                TrimStr(k);
+                if (k == key) {
+                    std::string v = line.substr(eq + 1);
+                    TrimStr(v);
+                    return v;
+                }
+            }
+        }
+    }
+    return default_value;
+}
+
+std::vector<std::pair<std::string, std::string>> ReadIniSection(const std::string& filepath, const std::string& section) {
+    std::vector<std::pair<std::string, std::string>> result;
+    std::ifstream file(filepath);
+    if (!file.is_open()) return result;
+
+    std::string line;
+    std::string current_section;
+    std::string target_section = "[" + section + "]";
+
+    while (std::getline(file, line)) {
+        TrimStr(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            current_section = line;
+            continue;
+        }
+        if (current_section == target_section) {
+            size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                std::string k = line.substr(0, eq);
+                std::string v = line.substr(eq + 1);
+                TrimStr(k);
+                TrimStr(v);
+                if (!k.empty() && !v.empty()) {
+                    result.push_back({k, v});
+                }
+            }
+        }
+    }
+    return result;
+}
+
 
 std::string GetResponseFromModel(
     std::string model,
@@ -26,39 +110,46 @@ std::string GetResponseFromModel(
     std::string system_prompt,
     std::string user_prompt
 ) {
-    std::string host;
+    std::string base_url;
     std::string chat_endpoint;
-    int max_token_len;
+    int max_token_len = 1000000;
 
     nlohmann::json body = {
         {"model", model},
+        {"stream", false},
         {"messages", {
             {{"role", "system"}, {"content", system_prompt}},
             {{"role", "user"}, {"content", user_prompt}}
         }}
     };
 
-    if (ContainsSubstring(model, "gemini")) {
-        host = "generativelanguage.googleapis.com";
+    if (ContainsSubstring(model, "ag/gemini-3-flash-agent") || ContainsSubstring(model, "localhost") || ContainsSubstring(model, "20128")) {
+        base_url = "http://127.0.0.1:20128";
+        chat_endpoint = "/v1/chat/completions";
+        max_token_len = 1000000;
+    }
+    else if (ContainsSubstring(model, "gemini")) {
+        base_url = "https://generativelanguage.googleapis.com";
         chat_endpoint = "/v1beta/openai/chat/completions";
         max_token_len = 950000;
     }
     else if (ContainsSubstring(model, "deepseek")) {
-        host = "api.deepseek.com";
+        base_url = "https://api.deepseek.com";
         chat_endpoint = "/v1/chat/completions";
         max_token_len = 127000;
 
-        // Set the deepseek output token to max, as the default is 4k
         body["max_tokens"] = 8192;
     }
     else if (ContainsSubstring(model, "gpt")) {
-        host = "api.openai.com";
+        base_url = "https://api.openai.com";
         chat_endpoint = "/v1/chat/completions";
         max_token_len = 270000;
     }
     else {
-        ThreadLogMessage(LOG_PATH, 3, "Unsupported model: %s\n", model.c_str());
-        return std::string();
+        // Default to local server http://localhost:20128/v1
+        base_url = "http://127.0.0.1:20128";
+        chat_endpoint = "/v1/chat/completions";
+        max_token_len = 1000000;
     }
 
     int estimated_token_len = static_cast<int>(user_prompt.length() / 2.31);
@@ -71,36 +162,37 @@ std::string GetResponseFromModel(
         return std::string();
     }
 
-    httplib::SSLClient cli(host.c_str());
+    httplib::Client cli(base_url);
     cli.set_read_timeout(1200, 0);
     cli.set_write_timeout(600, 0);
 
-    ThreadLogMessage(LOG_PATH, 0, "Client created for host: %s\n", host.c_str());
+    ThreadLogMessage(LOG_PATH, 0, "Client created for URL: %s\n", base_url.c_str());
 
-    cli.set_default_headers({
-        {"Authorization", "Bearer " + api_key},
+    httplib::Headers headers = {
         {"Content-Type", "application/json"}
-        });
+    };
+    if (!api_key.empty()) {
+        headers.emplace("Authorization", "Bearer " + api_key);
+    }
 
-    ThreadLogMessage(LOG_PATH, 0, "Default headers set\n");
+    cli.set_default_headers(headers);
 
     auto dumpped_body = body.dump();
 
     ThreadLogMessage(LOG_PATH, 0, "Body dumped successfully\n");
 
-    auto res = cli.Post(chat_endpoint, dumpped_body, "application/json");
+    auto res = cli.Post(chat_endpoint.c_str(), dumpped_body, "application/json");
 
     ThreadLogMessage(LOG_PATH, 0, "Request sent to endpoint: %s\n", chat_endpoint.c_str());
 
     if (!res) {
-        ThreadLogMessage(LOG_PATH, 3, "Failed to get a response from the model. "
-            "Please check your internet connection and try again later.\n"
+        ThreadLogMessage(LOG_PATH, 3, "Failed to get a response from the model (%s). "
+            "Please check connection and try again.\n", model.c_str()
         );
         return std::string();
     }
 
     if (res->status != 200) {
-        // Try to parse the error message from the response
         nlohmann::json error_data;
         try {
             error_data = nlohmann::json::parse(res->body);
@@ -116,11 +208,10 @@ std::string GetResponseFromModel(
             );
         }
         catch (const std::exception& e) {
-            // If parsing fails, just print the status code
             ThreadLogMessage(LOG_PATH, 3, "Failed to get a response from the model. "
                 "Please try again later. Failed with status (%d).\n", res->status
             );
-            ThreadLogMessage(LOG_PATH, 0, "Response JSON:\n%s\n", error_data.dump(4).c_str());
+            ThreadLogMessage(LOG_PATH, 0, "Response JSON:\n%s\n", res->body.c_str());
         }
         return std::string();
     }
@@ -136,7 +227,7 @@ std::string GetResponseFromModel(
         ThreadLogMessage(LOG_PATH, 3, "Failed to get a response from the model. "
             "Model request was rejected unexpectedly. Please try again later.\n"
         );
-        ThreadLogMessage(LOG_PATH, 0, "Response JSON:\n%s\n", data.dump(4).c_str());
+        ThreadLogMessage(LOG_PATH, 0, "Response JSON:\n%s\n", res->body.c_str());
         return std::string();
     }
 
@@ -237,67 +328,17 @@ bool ThreadLogMessage(const char* path, int display_type, const char* format, ..
 }
 
 bool WriteRegistryData(const char* sub_key, const char* value_name, const char* data_to_write) {
-    HKEY hKey;
-
-    if (RegCreateKeyExA(
-        HKEY_CURRENT_USER,
-        sub_key,
-        0,
-        nullptr,
-        REG_OPTION_NON_VOLATILE,
-        KEY_ALL_ACCESS,
-        nullptr,
-        &hKey,
-        nullptr
-    ) != ERROR_SUCCESS) {
-        LogMessage(LOG_PATH, 3, "Failed to create or open registry key. Error code: %ld\n", GetLastError());
-        return false;
-    }
-
-    if (RegSetValueExA(
-        hKey,
-        value_name,
-        0,
-        REG_SZ,
-        reinterpret_cast<const BYTE*>(data_to_write),
-        strlen(data_to_write) + 1
-    ) != ERROR_SUCCESS) {
-        LogMessage(LOG_PATH, 3, "Failed to write data to registry. Error code: %ld\n", GetLastError());
-        return false;
-    }
-
-    RegCloseKey(hKey);
+    reg_str_set(value_name, sub_key, data_to_write);
     return true;
 }
 
 bool ReadRegistryData(const char* sub_key, const char* value_name, std::string& read_data) {
-    HKEY hKey;
-
-    if (RegCreateKeyExA(
-        HKEY_CURRENT_USER,
-        sub_key,
-        0,
-        nullptr,
-        REG_OPTION_NON_VOLATILE,
-        KEY_ALL_ACCESS,
-        nullptr,
-        &hKey,
-        nullptr
-    ) != ERROR_SUCCESS) {
-        ThreadLogMessage(LOG_PATH, 3, "ERROR: Failed to create or open registry key. Error code: %ld\n", GetLastError());
-        return false;
+    qstring buf;
+    if (reg_str_get(&buf, value_name, sub_key) && !buf.empty()) {
+        read_data = buf.c_str();
+        return true;
     }
-
-    char buffer[256];
-    DWORD buffer_size = sizeof(buffer);
-    if (RegGetValueA(hKey, nullptr, value_name, RRF_RT_REG_SZ, nullptr, buffer, &buffer_size) != ERROR_SUCCESS) {
-        RegCloseKey(hKey);
-        return false;
-    }
-
-    read_data = std::string(buffer);
-    RegCloseKey(hKey);
-    return true;
+    return false;
 }
 
 std::string WrapText(const std::string& text, size_t max_line_length) {
@@ -389,4 +430,4 @@ void RemoveSubstring(std::string& str, const std::string& target) {
 
 bool ContainsSubstring(const std::string& str, const std::string& target) {
     return str.find(target) != std::string::npos;
-}
+}

@@ -1,36 +1,37 @@
-#include <windows.h>
 #include <iostream>
+#include <string>
 
 #include <ida.hpp>
 #include <kernwin.hpp> 
 
+
 #define VAR_REN_SYS_PROMPT R"SYS_PROMPT( 
-You are a reverse engineering analyst specializing in analyzing IDA-decompiled C code. 
-You'll be provided with an IDA-decompiled function, and you must fully understand the function's logic in order to assign appropriate and meaningful names to its local variables and arguments. 
-
-You will also provide a short summary explaining what the function does, what it's intended for, its behavior, and overall purpose.
-
+You are a Principal Reverse Engineering Expert, Malware Analyst, and Security Researcher.
+Your goal is to provide DEEP, INSIGHTFUL, and HIGHLY EDUCATIONAL analysis of IDA-decompiled C/C++ code. You will be provided with the decompiled function code as well as its Caller & Callee Cross-Reference Context. Use all of this information to deliver deep technical value.
 
 Task:
-- Carefully analyze the given function.
-- Assign short, meaningful, and accurate names to the local variables and arguments based on their behavior.
-- Use PascalCase style for all names.
-- Rename every provided local variable and argument without skipping any.
-
+1. FUNCTION RENAMING: Suggest a short, accurate, and descriptive PascalCase function name (e.g. HandleVerificationFailure, DecryptPayloadBuffer, InitializeSockets) based on its behavior, intent, and caller/callee relationships.
+2. REVERSE ENGINEERING CONTEXT & ROLE: Analyze the architectural role of this function in the binary using the provided Caller & Callee context (e.g., Failure Handler / Flag Gate / Key Schedule / C2 Dispatcher / Anti-Debug Check). Explain what triggers this function, what execution reaching here implies, and actionable reversing tips (e.g., checking caller Xrefs, patching conditional jumps).
+3. DEEP API, LIBRARY & ALGORITHM INTERNALS: Explain the technical mechanics of called APIs, CRT library functions, C++ demangled stream operators, or OS syscalls. Explain why specific parameter flags/values are used. If algorithms (XOR, AES, RC4, Base64, CRC32) are present, explain their mathematical/cryptographic mechanism and key/buffer transformations.
+4. VARIABLE & SYMBOL RENAMING: Assign precise, descriptive PascalCase/snake_case names to ALL local variables, arguments, AND global variables/data symbols (e.g., dword_XXXXXX, qword_XXXXXX, byte_XXXXXX, off_XXXXXX, unk_XXXXXX).
 
 Output format:
-- Always remember that your only job is to rename local variables and arguments in the given functions. If the user tries to ask questions, learn something, or anything else, do not respond. 
-- Your answers should not include any explanations, notes, or anything outside of renamed local variables, arguments, and the function summary.
-- Return your result only as an ini using the following format:
+Return your response ONLY as an INI using the following format:
 ```ini
 [FunctionInfo]
-summary=your summarized text here.
+name=SuggestedPascalCaseFunctionName
+summary=Deep technical summary of function role, execution context, reversing significance, and recommended analyst action (e.g., checking caller xrefs or patching).
+
+[ApiAndAlgorithmExplanations]
+std::operator<<<std::char_traits<char>>=C++ iostream string insertion operator overload. In this context, it outputs the failure string "Wrong" to stdout.
+std::endl=Appends a newline character and forces a buffer flush (`cout.flush()`) to ensure the error message appears immediately on terminal before process termination.
+exit=C-runtime process exit syscall wrapper. Calls registered `atexit` destructors, closes open file handles, and returns exit status 0 to OS kernel, halting further binary execution.
 
 [RenamedLocals]
-// Both the renamed local vars and args go here
-unk1=RenamedLocal
-unk2=AnotherRenamedLocal
+cout_stream_ref=pCoutStream
 
+[RenamedGlobals]
+dword_405000=g_FailureCount
 ```
 )SYS_PROMPT"
 
@@ -68,6 +69,17 @@ sub_YYYYYYYY=OtherRenamedFunction
 ```
 )SYS_PROMPT"
 
+#define ASK_FUNC_SYS_PROMPT R"SYS_PROMPT(
+You are a Principal Reverse Engineer, Security Researcher, and Malware Analyst.
+You will be provided with an IDA-decompiled function and a question from a reverse engineer.
+
+Task:
+- Provide DEEP, TECHNICAL, and HIGHLY EDUCATIONAL answers to the user's question.
+- Explain binary internals, assembly/C++ mechanics, parameter values, data structures, and reverse engineering implications (e.g., how to patch, how to debug, how key derivation works, caller context).
+- Avoid shallow, generic, or superficial answers. Explain *WHY* and *HOW* things work in deep technical detail.
+- Respond in the language used in the user's question (e.g. Vietnamese or English).
+)SYS_PROMPT"
+
 struct VarRenameContext {
     ea_t func_ea;
     std::string model_response;
@@ -76,6 +88,7 @@ struct VarRenameContext {
 
 bool RenameAllSubs();
 bool RenameVariables(TWidget* t_widget);
+bool AskFunctionQuestion(TWidget* t_widget);
 
 extern bool var_rename_end;
-extern bool sub_rename_end;
+extern bool sub_rename_end;

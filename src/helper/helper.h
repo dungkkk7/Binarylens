@@ -1,7 +1,8 @@
-#include <windows.h>
 #include <iostream>
+#include <string>
+#include <vector>
+#include <chrono>
 
-#define REACTION_TIME(stop, start, freq) ((double)((stop).QuadPart - (start).QuadPart) / (freq).QuadPart)
 #define LOG_PATH "BinaryLensLog.txt"
 
 bool LogMessage(const char* path, int display_type, const char* format, ...);
@@ -22,3 +23,8 @@ std::string GetResponseFromModel(
 void RemoveSubstring(std::string& str, const std::string& target);
 bool ContainsSubstring(const std::string& str, const std::string& target);
 void TrimStr(std::string& s);
+std::string GetTempFilePath(const char* prefix);
+void DeleteTempFile(const std::string& filepath);
+std::string ReadIniValue(const std::string& filepath, const std::string& section, const std::string& key, const std::string& default_value = "");
+std::vector<std::pair<std::string, std::string>> ReadIniSection(const std::string& filepath, const std::string& section);
+
