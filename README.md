@@ -20,6 +20,8 @@ In this example, an anonymous `sub_402306` routine becomes `TrimStringView`, wit
 
 - **Rename all subroutines** — sends the decompiled binary context to the selected model and applies descriptive names to discovered `sub_...` functions. The plugin can run a second pass for functions missed by the first response and displays a final summary.
 - **Rename variables & annotate APIs** — analyzes the current pseudocode function, renames local variables and global symbols, optionally renames the function itself, adds a function summary, and places inline comments on relevant API/algorithm call sites.
+- **Recover types and prototypes** — infers high-confidence local variable types and a useful C function prototype, then applies them through the IDA/Hex-Rays type system without overwriting existing user-defined types.
+- **Annotate logic blocks** — adds concise comments to important guards, loops, branches, parsing steps, error paths, and returns using basic-block addresses from the function CFG.
 - **Ask a custom question** — ask an open-ended question about the current function in the language you use. The answer is shown in IDA and written to the plugin log.
 - **Caller/callee context** — prompts include cross-reference context and selected API/library information to improve analysis quality.
 - **Multiple model backends** — use the included local endpoint or configure Gemini, DeepSeek, or OpenAI with an API key.

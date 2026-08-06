@@ -5,6 +5,9 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <cstdlib>
+#include <iomanip>
+#include <map>
 #include <unistd.h>
 #include <set>
 
@@ -19,6 +22,8 @@
 #include <funcs.hpp>
 #include <name.hpp>
 #include <hexrays.hpp>
+#include <gdl.hpp>
+#include <typeinf.hpp>
 #include <xref.hpp>
 #include <bytes.hpp>
 #include <segment.hpp>
@@ -205,6 +210,265 @@ std::string GetCalleeDecompiledCode(func_t* func_ptr, int max_callees = 8) {
     return "";
 }
 
+static bool ParseModelAddress(const std::string& key, ea_t* address) {
+    if (!address) return false;
+
+    size_t prefix = key.find("0x");
+    if (prefix == std::string::npos)
+        prefix = key.find("0X");
+    if (prefix == std::string::npos)
+        return false;
+
+    const char* begin = key.c_str() + prefix + 2;
+    char* end = nullptr;
+    unsigned long long value = std::strtoull(begin, &end, 16);
+    if (end == begin)
+        return false;
+
+    *address = static_cast<ea_t>(value);
+    return true;
+}
+
+static double ReadModelConfidence(
+    const std::string& filepath,
+    const std::string& section,
+    const std::string& key,
+    double default_value
+) {
+    std::string value = ReadIniValue(filepath, section, key);
+    if (value.empty())
+        return default_value;
+
+    try {
+        double confidence = std::stod(value);
+        if (confidence < 0.0 || confidence > 1.0)
+            return default_value;
+        return confidence;
+    }
+    catch (const std::exception&) {
+        return default_value;
+    }
+}
+
+static const char* GetBasicBlockKind(const qflow_chart_t& flow, size_t index) {
+    if (flow.is_ret_block(index))
+        return "return";
+    if (flow.is_noret_block(index))
+        return "no-return";
+
+    const qbasic_block_t& block = flow.blocks[index];
+    if (block.succ.size() > 1)
+        return "branch";
+    for (int successor : block.succ) {
+        if (successor >= 0 && static_cast<size_t>(successor) <= index)
+            return "loop/back-edge";
+    }
+    return "linear";
+}
+
+static std::string GetLogicBlockContext(func_t* func_ptr) {
+    if (!func_ptr)
+        return "";
+
+    qflow_chart_t flow(
+        "BinaryLens Logic Blocks",
+        func_ptr,
+        func_ptr->start_ea,
+        func_ptr->end_ea,
+        FC_NOEXT
+    );
+
+    if (flow.blocks.empty())
+        return "";
+
+    std::ostringstream context;
+    context << "\n=== LOGIC BLOCK MAP (use these addresses for comments) ===\n";
+    context << "Return one concise comment only for important blocks in [LogicBlockComments].\n";
+
+    for (size_t i = 0; i < flow.blocks.size(); i++) {
+        const qbasic_block_t& block = flow.blocks[i];
+        context << "Block " << i << ": start=0x" << std::hex << block.start_ea
+                << ", end=0x" << block.end_ea
+                << ", kind=" << GetBasicBlockKind(flow, i)
+                << ", successors=[";
+
+        for (size_t successor_index = 0; successor_index < block.succ.size(); successor_index++) {
+            if (successor_index > 0)
+                context << ", ";
+            int successor = block.succ[successor_index];
+            if (successor >= 0 && static_cast<size_t>(successor) < flow.blocks.size())
+                context << "0x" << flow.blocks[successor].start_ea;
+        }
+        context << "]\n";
+    }
+
+    return context.str();
+}
+
+static lvar_t* FindLocalVariable(lvars_t* lvars, const std::string& name) {
+    if (!lvars)
+        return nullptr;
+
+    for (size_t i = 0; i < lvars->size(); i++) {
+        lvar_t* lvar = &(*lvars)[i];
+        if (lvar->name == name.c_str())
+            return lvar;
+    }
+    return nullptr;
+}
+
+static bool ParseModelVariableType(const std::string& type_text, tinfo_t* type_info) {
+    if (!type_info)
+        return false;
+
+    std::string normalized_type = type_text;
+    TrimStr(normalized_type);
+    while (!normalized_type.empty() && normalized_type.back() == ';') {
+        normalized_type.pop_back();
+        TrimStr(normalized_type);
+    }
+
+    if (normalized_type.empty() || normalized_type == "unknown" || normalized_type == "auto")
+        return false;
+
+    std::string declaration = normalized_type + " __binarylens_value;";
+    qstring parsed_name;
+    return parse_decl(
+        type_info,
+        &parsed_name,
+        nullptr,
+        declaration.c_str(),
+        PT_SIL | PT_VAR | PT_HIGH
+    );
+}
+
+static int ApplyVariableTypesFromFile(
+    const std::string& response_path,
+    vdui_t* vdui
+) {
+    if (!vdui || !vdui->cfunc)
+        return 0;
+
+    auto variable_types = ReadIniSection(response_path, "VariableTypes");
+    int applied_count = 0;
+
+    for (const auto& entry : variable_types) {
+        const std::string& original_name = entry.first;
+        const std::string& type_text = entry.second;
+        double confidence = ReadModelConfidence(
+            response_path,
+            "VariableTypeConfidence",
+            original_name,
+            0.85
+        );
+
+        if (confidence < 0.75) {
+            LogMessage(LOG_PATH, 0, "Skipping low-confidence type for (%s): %.2f\n", original_name.c_str(), confidence);
+            continue;
+        }
+
+        tinfo_t type_info;
+        if (!ParseModelVariableType(type_text, &type_info)) {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] Failed to parse type for (%s): %s\n", original_name.c_str(), type_text.c_str());
+            continue;
+        }
+
+        lvars_t* lvars = vdui->cfunc->get_lvars();
+        lvar_t* lvar = FindLocalVariable(lvars, original_name);
+        if (!lvar) {
+            LogMessage(LOG_PATH, 0, "Type target not found: (%s)\n", original_name.c_str());
+            continue;
+        }
+
+        if (lvar->has_user_type()) {
+            LogMessage(LOG_PATH, 0, "Preserving existing user-defined type for (%s)\n", original_name.c_str());
+            continue;
+        }
+
+        if (vdui->set_lvar_type(lvar, type_info)) {
+            LogMessage(LOG_PATH, 0, "Applied type (%s) to (%s)\n", type_text.c_str(), original_name.c_str());
+            applied_count++;
+        }
+        else {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] IDA rejected type (%s) for (%s)\n", type_text.c_str(), original_name.c_str());
+        }
+    }
+
+    return applied_count;
+}
+
+static bool ApplyFunctionPrototypeFromFile(
+    const std::string& response_path,
+    func_t* func
+) {
+    if (!func)
+        return false;
+
+    std::string prototype = ReadIniValue(response_path, "FunctionInfo", "prototype");
+    if (prototype.empty())
+        return false;
+
+    double confidence = ReadModelConfidence(
+        response_path,
+        "FunctionInfo",
+        "prototype_confidence",
+        0.85
+    );
+    if (confidence < 0.75) {
+        LogMessage(LOG_PATH, 0, "Skipping low-confidence function prototype: %.2f\n", confidence);
+        return false;
+    }
+
+    if (apply_cdecl(nullptr, func->start_ea, prototype.c_str(), 0)) {
+        LogMessage(LOG_PATH, 0, "Applied function prototype (%.2f): %s\n", confidence, prototype.c_str());
+        return true;
+    }
+
+    LogMessage(LOG_PATH, 1, "[BinaryLens] Failed to apply function prototype: %s\n", prototype.c_str());
+    return false;
+}
+
+static int ApplyLogicBlockComments(
+    const std::string& response_path,
+    func_t* func,
+    cfunc_t* cfunc
+) {
+    if (!func)
+        return 0;
+
+    auto block_comments = ReadIniSection(response_path, "LogicBlockComments");
+    int applied_count = 0;
+
+    for (const auto& entry : block_comments) {
+        ea_t block_start = BADADDR;
+        if (!ParseModelAddress(entry.first, &block_start) ||
+            block_start < func->start_ea || block_start >= func->end_ea) {
+            LogMessage(LOG_PATH, 0, "Ignoring invalid logic block address: %s\n", entry.first.c_str());
+            continue;
+        }
+
+        std::string comment = entry.second;
+        TrimStr(comment);
+        if (comment.empty())
+            continue;
+        if (comment.size() > 400)
+            comment.resize(400);
+
+        std::string formatted_comment = "[BinaryLens] " + comment;
+        set_cmt(block_start, formatted_comment.c_str(), false);
+
+        if (cfunc) {
+            cfunc->set_user_cmt(treeloc_t{block_start, ITP_BLOCK1}, formatted_comment.c_str());
+        }
+        applied_count++;
+    }
+
+    if (cfunc && applied_count > 0)
+        cfunc->save_user_cmts();
+
+    return applied_count;
+}
+
 
 
 
@@ -388,6 +652,14 @@ bool RenameVariablesFromFile(std::string renamed_vars_path, VarRenameContext ren
         return false;
 
     LogMessage(LOG_PATH, 0, "RenameVariablesFromFile lvar num: (%d)\n", lvars->size());
+
+    int applied_type_count = ApplyVariableTypesFromFile(renamed_vars_path, vdui);
+    if (applied_type_count > 0) {
+        LogMessage(LOG_PATH, 1, "[BinaryLens] Applied %d inferred local variable types.\n", applied_type_count);
+    }
+    lvars = vdui->cfunc->get_lvars();
+    if (!lvars)
+        return false;
 
     for (size_t i = 0; i < lvars->size(); i++) {
         lvar_t* lvar = &(*lvars)[i];
@@ -650,6 +922,26 @@ public:
             return false;
         }
 
+        func_t* func = get_func(rename_context.func_ea);
+        if (!func) {
+            LogMessage(LOG_PATH, 3, "ERROR: get_func failed\n");
+            var_rename_end = true;
+            return false;
+        }
+
+        // Apply the signature before local renaming. The prompt intentionally asks
+        // for unnamed prototype parameters so apply_cdecl() does not overwrite the
+        // more descriptive local names returned in [RenamedLocals].
+        std::string new_func_name = ReadIniValue(renamed_vars_path, "FunctionInfo", "name");
+        if (!new_func_name.empty()) {
+            qstring cur_fname;
+            get_func_name(&cur_fname, func->start_ea);
+            if (set_name(func->start_ea, new_func_name.c_str(), SN_NOWARN | SN_FORCE)) {
+                LogMessage(LOG_PATH, 1, "[BinaryLens] Renamed function (%s) -> (%s)\n", cur_fname.c_str(), new_func_name.c_str());
+            }
+        }
+        ApplyFunctionPrototypeFromFile(renamed_vars_path, func);
+
         int renamed_var_count = 0;
         if (rename_context.rename_vars) {
             RenameVariablesFromFile(renamed_vars_path, rename_context, &renamed_var_count);
@@ -676,23 +968,6 @@ public:
             LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully renamed %d global data variables.\n", renamed_global_count);
         }
 
-
-        func_t* func = get_func(rename_context.func_ea);
-        if (!func) {
-            LogMessage(LOG_PATH, 3, "ERROR: get_func failed\n");
-            var_rename_end = true;
-            return false;
-        }
-
-        // Rename the function itself if a new name was suggested by model
-        std::string new_func_name = ReadIniValue(renamed_vars_path, "FunctionInfo", "name");
-        if (!new_func_name.empty()) {
-            qstring cur_fname;
-            get_func_name(&cur_fname, func->start_ea);
-            if (set_name(func->start_ea, new_func_name.c_str(), SN_NOWARN | SN_FORCE)) {
-                LogMessage(LOG_PATH, 1, "[BinaryLens] Renamed function (%s) -> (%s)\n", cur_fname.c_str(), new_func_name.c_str());
-            }
-        }
 
         std::string summary_val = ReadIniValue(renamed_vars_path, "FunctionInfo", "summary");
         auto api_explanations = ReadIniSection(renamed_vars_path, "ApiAndAlgorithmExplanations");
@@ -746,9 +1021,20 @@ public:
             LogMessage(LOG_PATH, 1, "[BinaryLens] Added %d inline comments for APIs/algorithms.\n", inline_cmt_count);
         }
 
-        // Refresh pseudocode view
+        // Apply block-level logic comments and refresh pseudocode view
         vdui_t* vdui = open_pseudocode(func->start_ea, OPF_REUSE);
-        if (vdui) vdui->refresh_view(true);
+        int logic_comment_count = 0;
+        if (vdui && vdui->cfunc) {
+            logic_comment_count = ApplyLogicBlockComments(
+                renamed_vars_path,
+                func,
+                vdui->cfunc
+            );
+            vdui->refresh_view(true);
+        }
+        if (logic_comment_count > 0) {
+            LogMessage(LOG_PATH, 1, "[BinaryLens] Added %d logic-block comments.\n", logic_comment_count);
+        }
 
         LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully set function comments & API/algorithm annotations.\n");
 
@@ -807,6 +1093,7 @@ bool RenameVariables(TWidget* t_widget) {
     func_t* func_ptr = get_func(func_ea);
     func += GetXrefContext(func_ptr);
     func += GetCalleeDecompiledCode(func_ptr);
+    func += GetLogicBlockContext(func_ptr);
 
     // Send the HTTP request in a thread to avoid freezing IDA
     std::thread([func = std::move(func), func_ea, rename_vars]() {
