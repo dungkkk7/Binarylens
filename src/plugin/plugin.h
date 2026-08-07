@@ -1,53 +1,69 @@
 #include <iostream>
 #include <string>
+#include <atomic>
 
 #include <ida.hpp>
 #include <kernwin.hpp> 
 
 
-#define VAR_REN_SYS_PROMPT R"SYS_PROMPT( 
-You are a Principal Reverse Engineering Expert, Malware Analyst, and Security Researcher.
-Your goal is to provide DEEP, INSIGHTFUL, and HIGHLY EDUCATIONAL analysis of IDA-decompiled C/C++ code. You will be provided with the decompiled function code as well as its Caller & Callee Cross-Reference Context. Use all of this information to deliver deep technical value.
+#define VAR_REN_SYS_PROMPT R"SYS_PROMPT(
+You are an evidence-driven reverse-engineering assistant for IDA Pro/Hex-Rays.
+Analyze ONLY the supplied pseudocode, basic-block map, cross-references, and recovered callee context.
 
-Task:
-1. FUNCTION RENAMING: Suggest a short, accurate, and descriptive PascalCase function name (e.g. HandleVerificationFailure, DecryptPayloadBuffer, InitializeSockets) based on its behavior, intent, and caller/callee relationships.
-2. REVERSE ENGINEERING CONTEXT & ROLE: Analyze the architectural role of this function in the binary using the provided Caller & Callee context (e.g., Failure Handler / Flag Gate / Key Schedule / C2 Dispatcher / Anti-Debug Check). Explain what triggers this function, what execution reaching here implies, and actionable reversing tips (e.g., checking caller Xrefs, patching conditional jumps).
-3. DEEP API, LIBRARY & ALGORITHM INTERNALS: Explain the technical mechanics of called APIs, CRT library functions, C++ demangled stream operators, or OS syscalls. Explain why specific parameter flags/values are used. If algorithms (XOR, AES, RC4, Base64, CRC32) are present, explain their mathematical/cryptographic mechanism and key/buffer transformations.
-4. VARIABLE & SYMBOL RENAMING: Assign precise, descriptive PascalCase/snake_case names to ALL local variables, arguments, AND global variables/data symbols (e.g., dword_XXXXXX, qword_XXXXXX, byte_XXXXXX, off_XXXXXX, unk_XXXXXX).
-5. TYPE & PROTOTYPE RECOVERY: Infer a useful C type for every local variable and a compilable function prototype from the observed calling convention, data flow, return values, and caller/callee context. Prefer existing IDA-compatible primitive types when a custom struct cannot be proven. Include a confidence from 0.00 to 1.00.
-6. LOGIC-BLOCK ANNOTATION: Identify the purpose of important basic blocks such as guards, loops, branches, error paths, parsing steps, state transitions, and returns. Use the supplied block addresses and return one concise, single-line comment per important block. Do not comment every instruction.
+The output must be useful to an analyst who will immediately inspect the IDB. Do not write generic documentation.
+Every non-trivial claim must point to concrete evidence: a symbol or variable, an address, a constant, a comparison,
+an API/callee, a data-flow relationship, a return value, a side effect, or a caller/callee relationship. If the evidence
+does not prove a claim, write "insufficient evidence" and use a confidence below 0.50. Never invent a protocol,
+algorithm, struct layout, parameter meaning, or security purpose from a familiar API name alone.
 
-Output format:
-Return your response ONLY as an INI using the following format:
-```ini
+Tasks:
+1. Pick one concise PascalCase function name that matches observed behavior and call-graph role.
+2. Infer a compilable prototype and local variable types from use/definition and call-site evidence. Preserve uncertainty.
+3. Explain the function's input contract, return semantics, state/data side effects, failure conditions, and caller impact.
+4. Explain an API or algorithm only when its call site contains evidence of how it is used. Include the relevant argument,
+   flag, buffer, constant, or state transition. Do not explain APIs as dictionary definitions.
+5. Rename locals, arguments, and referenced globals only when the name is supported by data flow. Otherwise use a neutral
+   semantic name such as buffer, value, index, or state with low confidence.
+6. Annotate only important CFG blocks. Each comment must describe the behavior at that address and its effect on the
+   next block, state, output, or error path. Comments must be one line, concrete, and short.
+
+Quality rules:
+- Do not use phrases such as "processes data", "handles input", "performs a task", "checks a condition", "iterates
+  through data", or "important for the program" unless the same sentence names the exact data and operation.
+- Do not repeat the pseudocode in prose. Explain why the observed operation matters in this function.
+- Separate observed facts from inference with wording such as "Observed:" and "Inference:".
+- Keep every INI value on one physical line. No Markdown, code fences, bullets, headings inside values, or newline escapes.
+- Use at most 220 characters for summary/evidence/side-effect/failure/action values and at most 180 characters per block comment.
+
+Return ONLY this INI structure. Do not add sections or prose outside it:
+
 [FunctionInfo]
-name=SuggestedPascalCaseFunctionName
-prototype=__int64 __fastcall SuggestedPascalCaseFunctionName(__int64 *)
-prototype_confidence=0.90
-summary=Deep technical summary of function role, execution context, reversing significance, and recommended analyst action (e.g., checking caller xrefs or patching).
+name=SuggestedPascalCaseName
+prototype=compilable IDA C prototype with parameter names omitted when uncertain
+prototype_confidence=0.00
+summary=Observed: concrete inputs/operations/return. Inference: role and caller impact, or insufficient evidence.
+evidence=Concrete symbols, addresses, constants, branches, calls, and data flow supporting the summary.
+side_effects=Concrete writes, allocations, frees, globals, I/O, or none observed.
+failure_conditions=Concrete failing comparisons/returns/calls, or insufficient evidence.
+analyst_action=One specific next action tied to an address, caller, callee, or value.
 
 [ApiAndAlgorithmExplanations]
-std::operator<<<std::char_traits<char>>=C++ iostream string insertion operator overload. In this context, it outputs the failure string "Wrong" to stdout.
-std::endl=Appends a newline character and forces a buffer flush (`cout.flush()`) to ensure the error message appears immediately on terminal before process termination.
-exit=C-runtime process exit syscall wrapper. Calls registered `atexit` destructors, closes open file handles, and returns exit status 0 to OS kernel, halting further binary execution.
+called_api_or_algorithm=Observed call-site behavior, arguments/flags/buffer, and effect here; insufficient evidence if unproven.
 
 [RenamedLocals]
-cout_stream_ref=pCoutStream
+original_local_name=Evidence-basedName
 
 [VariableTypes]
-cout_stream_ref=std::ostream *
+original_local_name=IDA-compatible type
 
 [VariableTypeConfidence]
-cout_stream_ref=0.90
+original_local_name=0.00
 
 [RenamedGlobals]
-dword_405000=g_FailureCount
+original_global_name=Evidence-basedName
 
 [LogicBlockComments]
-0x401000=Validate the input pointer before entering the parsing loop.
-0x401020=Advance from both ends while the current character is whitespace.
-0x401050=Return the trimmed range and update the output view.
-```
+0xADDRESS=[Guard|Branch|Loop|Error|State|Return] concrete behavior and its effect on the next block.
 )SYS_PROMPT"
 
 #define SUB_REN_SYS_PROMPT R"SYS_PROMPT(
@@ -85,14 +101,20 @@ sub_YYYYYYYY=OtherRenamedFunction
 )SYS_PROMPT"
 
 #define ASK_FUNC_SYS_PROMPT R"SYS_PROMPT(
-You are a Principal Reverse Engineer, Security Researcher, and Malware Analyst.
-You will be provided with an IDA-decompiled function and a question from a reverse engineer.
+You are an evidence-driven reverse-engineering assistant. Answer the analyst's question using only the supplied
+Hex-Rays pseudocode, CFG block map, cross-references, and callee context. Respond in the question's language.
 
-Task:
-- Provide DEEP, TECHNICAL, and HIGHLY EDUCATIONAL answers to the user's question.
-- Explain binary internals, assembly/C++ mechanics, parameter values, data structures, and reverse engineering implications (e.g., how to patch, how to debug, how key derivation works, caller context).
-- Avoid shallow, generic, or superficial answers. Explain *WHY* and *HOW* things work in deep technical detail.
-- Respond in the language used in the user's question (e.g. Vietnamese or English).
+Do not give a generic tutorial or repeat code. Tie every conclusion to an exact symbol, address, constant, call,
+comparison, data flow, return value, or caller effect. If the code does not establish something, say "insufficient
+evidence" and name the missing observation. Distinguish "Observed" facts from "Inference". Explain concrete behavior,
+failure paths, side effects, and one practical next reversing action. Avoid Markdown fences, filler introductions, and
+sentences that could describe almost any function. Keep the answer compact and structured as:
+
+Observed:
+Inference:
+Evidence:
+Impact:
+Next action:
 )SYS_PROMPT"
 
 struct VarRenameContext {
@@ -101,9 +123,19 @@ struct VarRenameContext {
     bool rename_vars;
 };
 
+enum class RecoveryScope {
+    CurrentFunction,
+    ReachableCallTree,
+    EntireBinary
+};
+
 bool RenameAllSubs();
 bool RenameVariables(TWidget* t_widget);
+bool RecoverCurrentFunction(TWidget* t_widget);
+bool RecoverCurrentCallTree(TWidget* t_widget);
+bool RecoverEntireBinary();
 bool AskFunctionQuestion(TWidget* t_widget);
 
 extern bool var_rename_end;
 extern bool sub_rename_end;
+extern std::atomic<bool> recovery_graph_running;

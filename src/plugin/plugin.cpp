@@ -5,9 +5,12 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <cctype>
 #include <iomanip>
 #include <map>
+#include <queue>
 #include <unistd.h>
 #include <set>
 
@@ -305,6 +308,156 @@ static std::string GetLogicBlockContext(func_t* func_ptr) {
     return context.str();
 }
 
+static std::string CleanModelText(std::string text) {
+    std::string cleaned;
+    std::istringstream lines(text);
+    std::string line;
+
+    while (std::getline(lines, line)) {
+        TrimStr(line);
+        if (line.empty())
+            continue;
+        if (line == "```" || line == "```ini" || line == "```text")
+            continue;
+
+        while (!line.empty() && (line[0] == '-' || line[0] == '*' || line.rfind("\xE2\x80\xA2", 0) == 0)) {
+            if (line.rfind("\xE2\x80\xA2", 0) == 0)
+                line.erase(0, 3);
+            else
+                line.erase(line.begin());
+            TrimStr(line);
+        }
+
+        if (line.rfind("Summary:", 0) == 0)
+            line.erase(0, 8);
+        else if (line.rfind("Explanation:", 0) == 0)
+            line.erase(0, 12);
+
+        for (char& ch : line) {
+            if (ch == '`')
+                ch = '\'';
+        }
+
+        TrimStr(line);
+        if (!line.empty()) {
+            if (!cleaned.empty())
+                cleaned += " ";
+            cleaned += line;
+        }
+    }
+
+    return cleaned;
+}
+
+static int CountTextOccurrences(const std::string& text, const std::string& needle) {
+    int count = 0;
+    size_t offset = 0;
+    while ((offset = text.find(needle, offset)) != std::string::npos) {
+        count++;
+        offset += needle.size();
+    }
+    return count;
+}
+
+static bool IsLowSignalAnalysisText(const std::string& raw_text) {
+    std::string text = CleanModelText(raw_text);
+    if (text.size() < 32)
+        return true;
+
+    std::string lower = text;
+    for (char& ch : lower)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    static const char* generic_phrases[] = {
+        "this function processes data",
+        "this function performs a task",
+        "this loop iterates through",
+        "this condition checks",
+        "this function handles",
+        "processes the input",
+        "performs some operation",
+        "manages the data",
+        "important for the program"
+    };
+
+    int generic_hits = 0;
+    for (const char* phrase : generic_phrases)
+        generic_hits += CountTextOccurrences(lower, phrase);
+
+    bool has_concrete_evidence = lower.find("0x") != std::string::npos
+        || lower.find("sub_") != std::string::npos
+        || lower.find("->") != std::string::npos
+        || lower.find("return") != std::string::npos
+        || lower.find("caller") != std::string::npos
+        || lower.find("callee") != std::string::npos
+        || lower.find("api") != std::string::npos;
+
+    return generic_hits >= 2 || (generic_hits > 0 && !has_concrete_evidence);
+}
+
+static std::string ExtractIniTextValue(
+    const std::string& response,
+    const std::string& section,
+    const std::string& key
+) {
+    std::istringstream input(response);
+    std::string line;
+    std::string current_section;
+    const std::string target_section = "[" + section + "]";
+
+    while (std::getline(input, line)) {
+        TrimStr(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#')
+            continue;
+        if (line.front() == '[' && line.back() == ']') {
+            current_section = line;
+            continue;
+        }
+        if (current_section != target_section)
+            continue;
+
+        size_t separator = line.find('=');
+        if (separator == std::string::npos)
+            continue;
+        std::string current_key = line.substr(0, separator);
+        TrimStr(current_key);
+        if (current_key != key)
+            continue;
+
+        std::string value = line.substr(separator + 1);
+        TrimStr(value);
+        return value;
+    }
+
+    return "";
+}
+
+static bool IsWeakRecoveryResponse(const std::string& response) {
+    const std::string summary = ExtractIniTextValue(response, "FunctionInfo", "summary");
+    const bool has_analysis_section = response.find("[ApiAndAlgorithmExplanations]") != std::string::npos
+        || response.find("[LogicBlockComments]") != std::string::npos
+        || response.find("[VariableTypes]") != std::string::npos;
+
+    return response.find("[FunctionInfo]") == std::string::npos
+        || summary.empty()
+        || IsLowSignalAnalysisText(summary)
+        || !has_analysis_section;
+}
+
+static std::string BuildQualityRepairPrompt(const std::string& original_prompt) {
+    std::string repaired = original_prompt;
+    repaired += R"PROMPT(
+
+QUALITY REPAIR:
+The previous response was rejected because it was generic, incomplete, or not grounded in the supplied function.
+Rewrite the complete INI response. For every summary, API explanation, and block comment, cite the concrete variable,
+comparison, constant, address, call target, buffer, return value, or caller/callee effect that supports it. Replace any
+claim that could apply to an arbitrary function with "insufficient evidence" and confidence below 0.50. Do not add
+Markdown, bullets, explanations outside the INI, or multiline values.
+)PROMPT";
+    return repaired;
+}
+
 static lvar_t* FindLocalVariable(lvars_t* lvars, const std::string& name) {
     if (!lvars)
         return nullptr;
@@ -438,6 +591,7 @@ static int ApplyLogicBlockComments(
 
     auto block_comments = ReadIniSection(response_path, "LogicBlockComments");
     int applied_count = 0;
+    std::set<ea_t> applied_blocks;
 
     for (const auto& entry : block_comments) {
         ea_t block_start = BADADDR;
@@ -447,14 +601,13 @@ static int ApplyLogicBlockComments(
             continue;
         }
 
-        std::string comment = entry.second;
-        TrimStr(comment);
-        if (comment.empty())
+        std::string comment = CleanModelText(entry.second);
+        if (comment.empty() || IsLowSignalAnalysisText(comment) || !applied_blocks.insert(block_start).second)
             continue;
-        if (comment.size() > 400)
-            comment.resize(400);
+        if (comment.size() > 180)
+            comment.resize(180);
 
-        std::string formatted_comment = "[BinaryLens] " + comment;
+        std::string formatted_comment = "[BL] " + comment;
         set_cmt(block_start, formatted_comment.c_str(), false);
 
         if (cfunc) {
@@ -475,6 +628,7 @@ static int ApplyLogicBlockComments(
 
 bool sub_rename_end = true;
 bool var_rename_end = true;
+std::atomic<bool> recovery_graph_running(false);
 
 int sub_ren_pass_count = 0;
 std::vector<std::string> failed_func_names;
@@ -932,7 +1086,7 @@ public:
         // Apply the signature before local renaming. The prompt intentionally asks
         // for unnamed prototype parameters so apply_cdecl() does not overwrite the
         // more descriptive local names returned in [RenamedLocals].
-        std::string new_func_name = ReadIniValue(renamed_vars_path, "FunctionInfo", "name");
+        std::string new_func_name = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "name"));
         if (!new_func_name.empty()) {
             qstring cur_fname;
             get_func_name(&cur_fname, func->start_ea);
@@ -969,8 +1123,18 @@ public:
         }
 
 
-        std::string summary_val = ReadIniValue(renamed_vars_path, "FunctionInfo", "summary");
-        auto api_explanations = ReadIniSection(renamed_vars_path, "ApiAndAlgorithmExplanations");
+        std::string summary_val = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "summary"));
+        std::string evidence_val = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "evidence"));
+        std::string side_effects_val = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "side_effects"));
+        std::string failure_conditions_val = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "failure_conditions"));
+        std::string analyst_action_val = CleanModelText(ReadIniValue(renamed_vars_path, "FunctionInfo", "analyst_action"));
+
+        std::map<std::string, std::string> api_explanations;
+        for (const auto& entry : ReadIniSection(renamed_vars_path, "ApiAndAlgorithmExplanations")) {
+            std::string explanation = CleanModelText(entry.second);
+            if (!explanation.empty() && !IsLowSignalAnalysisText(explanation))
+                api_explanations[CleanModelText(entry.first)] = explanation;
+        }
 
 
         if (summary_val.empty() && api_explanations.empty()) {
@@ -980,12 +1144,23 @@ public:
         }
 
         std::string summary = "================================================================================\n";
-        summary += "FUNCTION ANALYSIS SUMMARY:\n" + WrapText(summary_val, 80) + "\n\n";
+        summary += "FUNCTION ANALYSIS SUMMARY:\n";
+        if (!summary_val.empty() && !IsLowSignalAnalysisText(summary_val))
+            summary += WrapText(summary_val, 80) + "\n";
+        if (!evidence_val.empty())
+            summary += "EVIDENCE:\n" + WrapText(evidence_val, 80) + "\n";
+        if (!side_effects_val.empty())
+            summary += "SIDE EFFECTS:\n" + WrapText(side_effects_val, 80) + "\n";
+        if (!failure_conditions_val.empty())
+            summary += "FAILURE CONDITIONS:\n" + WrapText(failure_conditions_val, 80) + "\n";
+        if (!analyst_action_val.empty())
+            summary += "NEXT ANALYST ACTION:\n" + WrapText(analyst_action_val, 80) + "\n";
+        summary += "\n";
 
         if (!api_explanations.empty()) {
             summary += "KEY APIS, LIBRARIES & ALGORITHMS:\n";
             for (const auto& kv : api_explanations) {
-                summary += "• " + kv.first + ": " + WrapText(kv.second, 76) + "\n";
+                summary += "- " + kv.first + ": " + WrapText(kv.second, 76) + "\n";
             }
             summary += "\n";
         }
@@ -996,10 +1171,13 @@ public:
         // Set inline comments at matching instruction EAs
         if (!api_explanations.empty()) {
             int inline_cmt_count = 0;
+            std::set<ea_t> commented_eas;
             for (const auto& kv : api_explanations) {
                 const std::string& item_name = kv.first;
                 const std::string& explanation = kv.second;
-                std::string cmt = item_name + ": " + explanation;
+                std::string cmt = "[BL] " + item_name + ": " + explanation;
+                if (cmt.size() > 400)
+                    cmt.resize(400);
 
                 for (ea_t ea = func->start_ea; ea < func->end_ea; ea = get_item_end(ea)) {
                     ea_t target = get_first_fcref_from(ea);
@@ -1010,7 +1188,8 @@ public:
                         qstring qtarget_name;
                         if (get_name(&qtarget_name, target) > 0) {
                             std::string tname = qtarget_name.c_str();
-                            if (ContainsSubstring(tname, item_name) || ContainsSubstring(item_name, tname)) {
+                            if ((ContainsSubstring(tname, item_name) || ContainsSubstring(item_name, tname))
+                                && commented_eas.insert(ea).second) {
                                 set_cmt(ea, cmt.c_str(), false);
                                 inline_cmt_count++;
                             }
@@ -1038,20 +1217,334 @@ public:
 
         LogMessage(LOG_PATH, 1, "[BinaryLens] Successfully set function comments & API/algorithm annotations.\n");
 
-        // check if the funcs name starts with sub_
-        qstring func_name;
-        get_func_name(&func_name, func->start_ea);
-        if (qstrncmp(func_name.c_str(), "sub_", 4) == 0) {
-            LogMessage(LOG_PATH, 3, "We highly recommend renaming all subroutines before analyzing specific functions"
-                ", as this ensures more accurate renaming and analysis results.\n"
-            );
-        }
-
         DeleteTempFile(renamed_vars_path);
         var_rename_end = true;
         return 0;
     }
 };
+
+struct RecoveryNode {
+    ea_t function_ea = BADADDR;
+    std::vector<ea_t> callees;
+    std::vector<ea_t> callers;
+    size_t unresolved_callees = 0;
+};
+
+static bool IsRecoverableFunction(func_t* func) {
+    return func != nullptr && (func->flags & FUNC_LIB) == 0;
+}
+
+static std::vector<ea_t> GetInternalCallees(func_t* func) {
+    std::set<ea_t> unique_callees;
+    if (!func)
+        return {};
+
+    for (ea_t ea = func->start_ea; ea < func->end_ea; ea = get_item_end(ea)) {
+        for (ea_t target = get_first_fcref_from(ea); target != BADADDR; target = get_next_fcref_from(ea, target)) {
+            func_t* callee = get_func(target);
+            if (callee && callee->start_ea != func->start_ea && IsRecoverableFunction(callee))
+                unique_callees.insert(callee->start_ea);
+        }
+    }
+
+    return std::vector<ea_t>(unique_callees.begin(), unique_callees.end());
+}
+
+static bool BuildRecoveryGraph(
+    RecoveryScope scope,
+    ea_t root_ea,
+    std::map<ea_t, RecoveryNode>* graph
+) {
+    if (!graph)
+        return false;
+    graph->clear();
+
+    std::set<ea_t> selected;
+    if (scope == RecoveryScope::EntireBinary) {
+        for (int i = 0; i < get_func_qty(); i++) {
+            func_t* func = getn_func(i);
+            if (IsRecoverableFunction(func))
+                selected.insert(func->start_ea);
+        }
+    }
+    else {
+        func_t* root = get_func(root_ea);
+        if (!IsRecoverableFunction(root))
+            return false;
+
+        std::queue<ea_t> pending;
+        pending.push(root->start_ea);
+        while (!pending.empty()) {
+            ea_t current = pending.front();
+            pending.pop();
+            if (!selected.insert(current).second)
+                continue;
+
+            func_t* func = get_func(current);
+            for (ea_t callee_ea : GetInternalCallees(func))
+                pending.push(callee_ea);
+        }
+    }
+
+    for (ea_t function_ea : selected) {
+        RecoveryNode node;
+        node.function_ea = function_ea;
+        node.callees = GetInternalCallees(get_func(function_ea));
+        for (ea_t callee_ea : node.callees) {
+            if (selected.find(callee_ea) != selected.end())
+                node.unresolved_callees++;
+        }
+        graph->emplace(function_ea, std::move(node));
+    }
+
+    for (auto& entry : *graph) {
+        RecoveryNode& node = entry.second;
+        std::vector<ea_t> filtered_callees;
+        for (ea_t callee_ea : node.callees) {
+            if (graph->find(callee_ea) != graph->end()) {
+                filtered_callees.push_back(callee_ea);
+                (*graph)[callee_ea].callers.push_back(node.function_ea);
+            }
+        }
+        node.callees = std::move(filtered_callees);
+        node.unresolved_callees = node.callees.size();
+    }
+
+    return !graph->empty();
+}
+
+class BuildRecoveryPrompt : public exec_request_t {
+public:
+    ea_t function_ea = BADADDR;
+    std::map<ea_t, std::string> recovered_callees;
+    std::string prompt;
+
+    ssize_t execute() override {
+        func_t* func = get_func(function_ea);
+        if (!func)
+            return -1;
+
+        cfuncptr_t cfunc = decompile(func);
+        if (!cfunc)
+            return -1;
+
+        const strvec_t& pseudocode = cfunc->get_pseudocode();
+        if (pseudocode.empty())
+            return -1;
+
+        prompt.clear();
+        prompt += "CURRENT FUNCTION (analyze this function only):\n";
+        for (const simpleline_t& line : pseudocode) {
+            qstring clean_line = line.line;
+            tag_remove(&clean_line);
+            prompt += clean_line.c_str();
+            prompt += "\n";
+        }
+
+        prompt += GetXrefContext(func);
+        prompt += GetLogicBlockContext(func);
+        prompt += "\n=== RECOVERED CALLEE CONTRACTS (processed bottom-up) ===\n";
+        if (recovered_callees.empty()) {
+            prompt += "(No internal callee has been recovered yet; infer only from this function.)\n";
+        }
+        else {
+            for (const auto& entry : recovered_callees) {
+                prompt += "Callee 0x";
+                std::ostringstream address;
+                address << std::hex << entry.first;
+                prompt += address.str() + ": " + entry.second + "\n";
+            }
+        }
+        return 0;
+    }
+};
+
+static bool LoadModelCredentials(std::string* model_to_use, std::string* api_key) {
+    if (!model_to_use || !api_key)
+        return false;
+
+    if (!ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", *model_to_use)
+        || model_to_use->empty()) {
+        *model_to_use = "ag/gemini-3-flash-agent";
+        WriteRegistryData("SOFTWARE\\BinaryLensPlugin", "model_to_use", model_to_use->c_str());
+    }
+
+    if (ContainsSubstring(*model_to_use, "ag/gemini-3-flash-agent")
+        || ContainsSubstring(*model_to_use, "localhost")
+        || ContainsSubstring(*model_to_use, "20128")) {
+        ReadRegistryData("SOFTWARE\\BinaryLensPlugin", "local_api_key", *api_key);
+        return true;
+    }
+
+    const char* key_name = nullptr;
+    const char* provider_name = nullptr;
+    if (ContainsSubstring(*model_to_use, "gemini")) {
+        key_name = "gemini_api_key";
+        provider_name = "Gemini";
+    }
+    else if (ContainsSubstring(*model_to_use, "deepseek")) {
+        key_name = "deepseek_api_key";
+        provider_name = "Deepseek";
+    }
+    else if (ContainsSubstring(*model_to_use, "gpt")) {
+        key_name = "openai_api_key";
+        provider_name = "OpenAI";
+    }
+
+    if (!key_name || ReadRegistryData("SOFTWARE\\BinaryLensPlugin", key_name, *api_key))
+        return true;
+
+    ThreadLogMessage(LOG_PATH, 3, "[BinaryLens] API key not found for %s. Configure it under Edit/BinaryLens/Select model.\n", provider_name);
+    return false;
+}
+
+static std::string BuildRecoveredCalleeContext(
+    ea_t function_ea,
+    const std::string& response
+) {
+    std::ostringstream address;
+    address << "0x" << std::hex << function_ea;
+    std::string recovered_name = CleanModelText(ExtractIniTextValue(response, "FunctionInfo", "name"));
+    std::string context = "name=" + (recovered_name.empty() ? address.str() : recovered_name);
+    std::string prototype = CleanModelText(ExtractIniTextValue(response, "FunctionInfo", "prototype"));
+    std::string summary = CleanModelText(ExtractIniTextValue(response, "FunctionInfo", "summary"));
+    std::string evidence = CleanModelText(ExtractIniTextValue(response, "FunctionInfo", "evidence"));
+    if (!prototype.empty())
+        context += "; prototype=" + prototype;
+    if (!summary.empty())
+        context += "; summary=" + summary;
+    if (!evidence.empty())
+        context += "; evidence=" + evidence;
+    return context;
+}
+
+static void StartRecoveryGraph(
+    std::map<ea_t, RecoveryNode> graph,
+    RecoveryScope scope
+) {
+    if (graph.empty() || recovery_graph_running.exchange(true))
+        return;
+
+    var_rename_end = false;
+    std::thread([graph = std::move(graph), scope]() mutable {
+        std::string model_to_use;
+        std::string api_key;
+        if (!LoadModelCredentials(&model_to_use, &api_key)) {
+            var_rename_end = true;
+            recovery_graph_running = false;
+            return;
+        }
+
+        const char* scope_name = scope == RecoveryScope::EntireBinary
+            ? "entire binary"
+            : "current call tree";
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Bottom-up recovery started for %zu functions (%s).\n", graph.size(), scope_name);
+
+        std::queue<ea_t> ready;
+        for (const auto& entry : graph) {
+            if (entry.second.unresolved_callees == 0)
+                ready.push(entry.first);
+        }
+
+        std::set<ea_t> processed;
+        std::map<ea_t, std::string> recovered_context;
+        while (processed.size() < graph.size()) {
+            if (ready.empty()) {
+                // A cycle/SCC has no leaf. Break it deterministically, then continue
+                // upward; callers still receive the best available callee contract.
+                for (const auto& entry : graph) {
+                    if (processed.find(entry.first) == processed.end()) {
+                        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Call-graph cycle detected at 0x%a; using a cycle breaker.\n", entry.first);
+                        ready.push(entry.first);
+                        break;
+                    }
+                }
+            }
+
+            ea_t function_ea = ready.front();
+            ready.pop();
+            if (!processed.insert(function_ea).second)
+                continue;
+
+            BuildRecoveryPrompt prompt_request;
+            prompt_request.function_ea = function_ea;
+            for (ea_t callee_ea : graph[function_ea].callees) {
+                auto recovered = recovered_context.find(callee_ea);
+                if (recovered != recovered_context.end())
+                    prompt_request.recovered_callees[callee_ea] = recovered->second;
+            }
+
+            if (execute_sync(prompt_request, MFF_WRITE) < 0 || prompt_request.prompt.empty()) {
+                ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Could not decompile 0x%a; continuing with callers.\n", function_ea);
+            }
+            else {
+                ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Recovering 0x%a (%zu/%zu) from leaf to root.\n", function_ea, processed.size(), graph.size());
+                std::string response = GetResponseFromModel(model_to_use, api_key, VAR_REN_SYS_PROMPT, prompt_request.prompt);
+                if (!response.empty() && IsWeakRecoveryResponse(response)) {
+                    ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Low-signal response at 0x%a; requesting evidence-grounded repair.\n", function_ea);
+                    response = GetResponseFromModel(model_to_use, api_key, BuildQualityRepairPrompt(VAR_REN_SYS_PROMPT), prompt_request.prompt);
+                }
+
+                if (response.empty()) {
+                    ThreadLogMessage(LOG_PATH, 3, "[BinaryLens] No model response for 0x%a; skipping apply.\n", function_ea);
+                }
+                else {
+                    RenameVars apply_request;
+                    apply_request.rename_context.func_ea = function_ea;
+                    apply_request.rename_context.model_response = std::move(response);
+                    apply_request.rename_context.rename_vars = true;
+                    execute_sync(apply_request, MFF_WRITE);
+                    var_rename_end = false;
+                    recovered_context[function_ea] = BuildRecoveredCalleeContext(function_ea, apply_request.rename_context.model_response);
+                }
+            }
+
+            for (ea_t caller_ea : graph[function_ea].callers) {
+                RecoveryNode& caller = graph[caller_ea];
+                if (caller.unresolved_callees > 0)
+                    caller.unresolved_callees--;
+                if (caller.unresolved_callees == 0)
+                    ready.push(caller_ea);
+            }
+        }
+
+        ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Bottom-up recovery finished: %zu functions processed.\n", processed.size());
+        var_rename_end = true;
+        recovery_graph_running = false;
+    }).detach();
+}
+
+bool RecoverCurrentFunction(TWidget* t_widget) {
+    return RenameVariables(t_widget);
+}
+
+bool RecoverCurrentCallTree(TWidget* t_widget) {
+    if (!t_widget)
+        t_widget = get_current_widget();
+    vdui_t* vdui = t_widget ? get_widget_vdui(t_widget) : nullptr;
+    if (!vdui || !vdui->cfunc) {
+        LogMessage(LOG_PATH, 3, "[BinaryLens] Open a Hex-Rays pseudocode view first.\n");
+        return false;
+    }
+
+    std::map<ea_t, RecoveryNode> graph;
+    if (!BuildRecoveryGraph(RecoveryScope::ReachableCallTree, vdui->cfunc->entry_ea, &graph)) {
+        LogMessage(LOG_PATH, 3, "[BinaryLens] No recoverable internal call tree found.\n");
+        return false;
+    }
+    StartRecoveryGraph(std::move(graph), RecoveryScope::ReachableCallTree);
+    return true;
+}
+
+bool RecoverEntireBinary() {
+    std::map<ea_t, RecoveryNode> graph;
+    if (!BuildRecoveryGraph(RecoveryScope::EntireBinary, BADADDR, &graph)) {
+        LogMessage(LOG_PATH, 3, "[BinaryLens] No recoverable functions found in the binary.\n");
+        return false;
+    }
+    StartRecoveryGraph(std::move(graph), RecoveryScope::EntireBinary);
+    return true;
+}
 
 bool RenameVariables(TWidget* t_widget) {
     LogMessage(LOG_PATH, 1, "[BinaryLens] Variable renaming started. This may take a few minutes, please wait...\n");
@@ -1148,6 +1641,15 @@ bool RenameVariables(TWidget* t_widget) {
         ThreadLogMessage(LOG_PATH, 0, "====================\n\n");
 
         std::string model_response = GetResponseFromModel(model_to_use, api_key, VAR_REN_SYS_PROMPT, func);
+        if (!model_response.empty() && IsWeakRecoveryResponse(model_response)) {
+            ThreadLogMessage(LOG_PATH, 1, "[BinaryLens] Low-signal response; requesting evidence-grounded repair.\n");
+            model_response = GetResponseFromModel(
+                model_to_use,
+                api_key,
+                BuildQualityRepairPrompt(VAR_REN_SYS_PROMPT),
+                func
+            );
+        }
         if (model_response.empty()) {
             var_rename_end = true;
             return;
@@ -1184,8 +1686,10 @@ public:
     ssize_t execute() override {
         std::string header = "=== BinaryLens AI Response ===\n\nQuestion:\n" + question + "\n\nAnswer:\n\n" + answer;
         
-        LogMessage(LOG_PATH, 1, "\n==================== Q&A ====================\nQuestion: %s\n\nAnswer:\n%s\n=============================================\n", question.c_str(), answer.c_str());
+        std::string clean_answer = CleanModelText(answer);
+        LogMessage(LOG_PATH, 1, "\n==================== Q&A ====================\nQuestion: %s\n\nAnswer:\n%s\n=============================================\n", question.c_str(), clean_answer.c_str());
 
+        header = "=== BinaryLens AI Response ===\n\nQuestion:\n" + question + "\n\nAnswer:\n\n" + clean_answer;
         info("%s", WrapText(header, 100).c_str());
 
         return 0;
@@ -1237,6 +1741,7 @@ bool AskFunctionQuestion(TWidget* t_widget) {
     func_t* func_ptr = get_func(func_ea);
     func_code += GetXrefContext(func_ptr);
     func_code += GetCalleeDecompiledCode(func_ptr);
+    func_code += GetLogicBlockContext(func_ptr);
 
     qstring func_name_q;
     get_func_name(&func_name_q, func_ea);

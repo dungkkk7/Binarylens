@@ -20,23 +20,22 @@
 TWidget* widget;
 
 bool HandleAnalysisActions(const char* action_name) {
-    if (strcmp(action_name, "rename_subs") == 0) {
-        if (sub_rename_end) {
-            RenameAllSubs();
-        }
+    if (strcmp(action_name, "recover_current") == 0) {
+        if (var_rename_end && !recovery_graph_running.load())
+            return RecoverCurrentFunction(widget);
     }
-
-    if (strcmp(action_name, "rename_vars") == 0) {
-        if (var_rename_end) {
-            RenameVariables(widget);
-        }
+    else if (strcmp(action_name, "recover_call_tree") == 0) {
+        if (var_rename_end && !recovery_graph_running.load())
+            return RecoverCurrentCallTree(widget);
     }
-
-    if (strcmp(action_name, "ask_question") == 0) {
-        AskFunctionQuestion(widget);
+    else if (strcmp(action_name, "recover_binary") == 0) {
+        if (var_rename_end && !recovery_graph_running.load())
+            return RecoverEntireBinary();
     }
-
-    if (strcmp(action_name, "about") == 0) {
+    else if (strcmp(action_name, "ask_question") == 0) {
+        return AskFunctionQuestion(widget);
+    }
+    else if (strcmp(action_name, "about") == 0) {
         info("BinaryLens - an IDA plugin that uses language models to speed up binary analysis."
             "\n\nFind more info at github.com/dungkkk7/Binarylens.\n\nv1.0.1 (Linux IDA 9.3 Pro edition)\n"
         );
@@ -95,18 +94,27 @@ FunctionActionHandler model_handler(HandleModelActions);
 FunctionActionHandler api_key_handler(HandleApiKeyActions);
 
 // Action descriptors
-const action_desc_t rename_subs_action = ACTION_DESC_LITERAL(
-    "BinaryLens:rename_subs",
-    "Rename all subroutines",
+const action_desc_t recover_current_action = ACTION_DESC_LITERAL(
+    "BinaryLens:recover_current",
+    "Recover Current Function",
     &analysis_handler,
     nullptr,
     nullptr,
     -1
 );
 
-const action_desc_t rename_vars_action = ACTION_DESC_LITERAL(
-    "BinaryLens:rename_vars",
-    "Rename variables & Annotate APIs",
+const action_desc_t recover_call_tree_action = ACTION_DESC_LITERAL(
+    "BinaryLens:recover_call_tree",
+    "Recover Current Call Tree (Bottom-Up)",
+    &analysis_handler,
+    nullptr,
+    nullptr,
+    -1
+);
+
+const action_desc_t recover_binary_action = ACTION_DESC_LITERAL(
+    "BinaryLens:recover_binary",
+    "Recover Entire Binary (Bottom-Up)",
     &analysis_handler,
     nullptr,
     nullptr,
@@ -201,8 +209,9 @@ ssize_t idaapi WidgetPopupCallback(void* user_data, int notification_code, va_li
         if (get_widget_type(t_widget) == BWN_PSEUDOCODE) {
             widget = t_widget;
 
+            attach_action_to_popup(t_widget, popup, "BinaryLens:recover_current", "BinaryLens/", SETMENU_APP);
+            attach_action_to_popup(t_widget, popup, "BinaryLens:recover_call_tree", "BinaryLens/", SETMENU_APP);
             attach_action_to_popup(t_widget, popup, "BinaryLens:ask_question", "BinaryLens/", SETMENU_APP);
-            attach_action_to_popup(t_widget, popup, "BinaryLens:rename_vars", "BinaryLens/", SETMENU_APP);
         }
     }
     return 0;
@@ -211,8 +220,9 @@ ssize_t idaapi WidgetPopupCallback(void* user_data, int notification_code, va_li
 plugmod_t* idaapi init() {
     DeleteTempFile(LOG_PATH);
 
-    if (!register_action(rename_subs_action)               ||
-        !register_action(rename_vars_action)               ||
+    if (!register_action(recover_current_action)           ||
+        !register_action(recover_call_tree_action)         ||
+        !register_action(recover_binary_action)            ||
         !register_action(ask_question_action)              ||
         !register_action(about_action)                     ||
         !register_action(ag_gemini_3_flash_agent_action)   ||
@@ -239,9 +249,10 @@ plugmod_t* idaapi init() {
     }
 
     // Attach options to edit menu
+    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:recover_current", SETMENU_APP);
+    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:recover_call_tree", SETMENU_APP);
+    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:recover_binary", SETMENU_APP);
     attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:ask_question", SETMENU_APP);
-    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:rename_vars", SETMENU_APP);
-    attach_action_to_menu("Edit/" ACTION_NAME "/", "BinaryLens:rename_subs", SETMENU_APP);
 
     attach_action_to_menu("Edit/" ACTION_NAME "/Select model/", "BinaryLens:ag/gemini-3-flash-agent", SETMENU_APP);
     attach_action_to_menu("Edit/" ACTION_NAME "/Select model/Gemini/", "BinaryLens:gemini-2.5-pro", SETMENU_APP);
@@ -264,8 +275,9 @@ plugmod_t* idaapi init() {
 void idaapi term() {
     unhook_from_notification_point(HT_UI, WidgetPopupCallback, nullptr);
 
-    unregister_action("BinaryLens:rename_subs");
-    unregister_action("BinaryLens:rename_vars");
+    unregister_action("BinaryLens:recover_current");
+    unregister_action("BinaryLens:recover_call_tree");
+    unregister_action("BinaryLens:recover_binary");
     unregister_action("BinaryLens:ask_question");
     unregister_action("BinaryLens:ag/gemini-3-flash-agent");
     unregister_action("BinaryLens:gemini-2.5-pro");
@@ -279,25 +291,24 @@ void idaapi term() {
 
 bool idaapi run(size_t) {
     int choice = ask_buttons(
-        "~R~ename All Subroutines",
-        "~V~ariables & Annotate",
-        "~A~sk Custom Question",
+        "~C~urrent Function",
+        "Current ~C~all Tree",
+        "Entire ~B~inary",
         ASKBTN_YES,
         "BinaryLens - Select Analysis Mode:\n\nChoose an analysis action to execute:"
     );
 
     if (choice == ASKBTN_YES) {
-        if (sub_rename_end) {
-            RenameAllSubs();
-        }
+        if (var_rename_end && !recovery_graph_running.load())
+            RecoverCurrentFunction(widget);
     }
     else if (choice == ASKBTN_NO) {
-        if (var_rename_end) {
-            RenameVariables(widget);
-        }
+        if (var_rename_end && !recovery_graph_running.load())
+            RecoverCurrentCallTree(widget);
     }
     else if (choice == ASKBTN_CANCEL) {
-        AskFunctionQuestion(widget);
+        if (var_rename_end && !recovery_graph_running.load())
+            RecoverEntireBinary();
     }
 
     return true;

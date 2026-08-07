@@ -16,17 +16,29 @@ BinaryLens turns low-level Hex-Rays output into a more readable analysis by addi
 
 In this example, an anonymous `sub_402306` routine becomes `TrimStringView`, with the trimming behavior, helper calls, and relevant API context documented directly in the pseudocode view. The generated names and comments are suggestions for the analyst and should still be reviewed before being used as final conclusions.
 
-## Features
+## Analysis modes
 
-- **Rename all subroutines** — sends the decompiled binary context to the selected model and applies descriptive names to discovered `sub_...` functions. The plugin can run a second pass for functions missed by the first response and displays a final summary.
-- **Rename variables & annotate APIs** — analyzes the current pseudocode function, renames local variables and global symbols, optionally renames the function itself, adds a function summary, and places inline comments on relevant API/algorithm call sites.
-- **Recover types and prototypes** — infers high-confidence local variable types and a useful C function prototype, then applies them through the IDA/Hex-Rays type system without overwriting existing user-defined types.
-- **Annotate logic blocks** — adds concise comments to important guards, loops, branches, parsing steps, error paths, and returns using basic-block addresses from the function CFG.
-- **Ask a custom question** — ask an open-ended question about the current function in the language you use. The answer is shown in IDA and written to the plugin log.
-- **Caller/callee context** — prompts include cross-reference context and selected API/library information to improve analysis quality.
-- **Multiple model backends** — use the included local endpoint or configure Gemini, DeepSeek, or OpenAI with an API key.
-- **Non-blocking requests** — model requests run in a worker thread while IDA API updates are synchronized on the main thread.
-- **Linux-native temporary files and persistence** — temporary analysis files use `/tmp`, while model selection and API keys use IDA's registry API.
+BinaryLens uses one recovery pipeline and lets you choose how far it should traverse:
+
+- **Recover Current Function** — analyzes only the function currently open in Hex-Rays. It can recover the function name, prototype, local/global names, high-confidence types, summary, API explanations, and comments for important CFG blocks.
+- **Recover Current Call Tree (Bottom-Up)** — starts at the current function, follows reachable internal callees, processes leaf functions first, and then re-decompiles callers with the recovered callee contracts. Recursive cycles are detected and broken deterministically so the run can continue.
+- **Recover Entire Binary (Bottom-Up)** — builds the internal call graph for the whole binary and processes functions from leaves toward callers. External/library functions are treated as terminal dependencies instead of being sent for recovery.
+- **Ask AI About Current Function** — answers a question about the selected function using its pseudocode, CFG, callers, callees, and API context. It does not modify the IDB.
+
+All three recovery modes apply changes through IDA/Hex-Rays on the main thread. Existing user-defined types are preserved, and low-confidence prototypes/types are skipped instead of being forced into the IDB.
+
+## Evidence-grounded output
+
+The recovery prompt requires every explanation to cite concrete evidence from the function: an address, variable, comparison, constant, call target, buffer, return value, data flow, or caller/callee effect. Generic sentences such as “this function processes data” are rejected. If the model lacks proof, it must return `insufficient evidence` with low confidence.
+
+BinaryLens validates the structured response and sends one repair request when the first answer is incomplete or low-signal. Before applying it, the plugin removes Markdown fences and list noise, keeps INI values single-line, limits comment length, deduplicates comments, and separates summary, evidence, side effects, failure conditions, and the next analyst action.
+
+Additional features:
+
+- API/algorithm explanations are attached to matching call sites when the target can be located.
+- Important guards, loops, branches, error paths, and returns receive one concise CFG-addressed comment.
+- Requests run in worker threads while IDA updates are synchronized on the main thread.
+- Use the included local endpoint or configure Gemini, DeepSeek, or OpenAI with an API key.
 
 ## Requirements
 
@@ -95,9 +107,10 @@ BinaryLens routes requests to the provider endpoint based on the selected model 
 
 After opening a binary and allowing Hex-Rays to decompile the target function:
 
-1. Open `Edit → BinaryLens`.
-2. Choose `Rename all subroutines`, `Rename variables & Annotate APIs`, or `Ask custom question about function...`.
-3. For pseudocode-specific actions, you can also right-click inside a Hex-Rays pseudocode view and select the BinaryLens action.
+1. Open a Hex-Rays pseudocode view for the function you want to recover.
+2. Open `Edit → BinaryLens` and choose one of the four analysis modes.
+3. Use `Recover Current Call Tree` when the current function depends on unnamed helpers; use `Recover Entire Binary` for a full call-graph pass.
+4. For function-scoped actions, you can also right-click inside the pseudocode view and select BinaryLens.
 
 The plugin writes diagnostic output to `BinaryLensLog.txt` in IDA's current working directory. Check this file when a request fails or a model response cannot be parsed.
 
@@ -105,7 +118,8 @@ The plugin writes diagnostic output to `BinaryLensLog.txt` in IDA's current work
 
 - The current CMake build is for Linux x86_64 and IDA Pro 9.3.
 - Hex-Rays decompiler access is required for all analysis actions.
-- Requests include large decompiled contexts, so processing time and token usage depend on the size of the binary/function and the selected model.
+- Current-function requests include the function and its local context. Bottom-up modes send each function separately and pass compact recovered callee contracts upward, so the entire binary is never placed in one model request.
+- Large binaries can still require many model requests in `Recover Entire Binary`; monitor `BinaryLensLog.txt` for progress and failures.
 - The local backend must be running before an analysis action is started.
 - Model output is applied to the IDB. Review AI-generated names, comments, and summaries before relying on them in a report.
 
