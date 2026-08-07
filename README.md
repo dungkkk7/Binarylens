@@ -76,6 +76,17 @@ cp build/BinaryLens.so ~/.idapro/plugins/
 
 If your IDA installation uses a different user plugin directory, copy the file to that directory instead. Do not commit the generated `build/` directory.
 
+### Update an existing installation
+
+After rebuilding, replace the installed plugin and restart IDA so the shared library is unloaded and loaded again:
+
+```bash
+cmake --build build --parallel
+cp build/BinaryLens.so ~/.idapro/plugins/BinaryLens.so
+```
+
+If the plugin does not appear, verify that the destination is the user plugin directory used by your IDA installation. The active menu is `Edit → BinaryLens`; old `Rename all subroutines` and `Rename variables & Annotate APIs` actions are no longer used.
+
 ## Configure a model
 
 The default model is the local `ag/gemini-3-flash-agent` endpoint:
@@ -112,6 +123,8 @@ After opening a binary and allowing Hex-Rays to decompile the target function:
 3. Use `Recover Current Call Tree` when the current function depends on unnamed helpers; use `Recover Entire Binary` for a full call-graph pass.
 4. For function-scoped actions, you can also right-click inside the pseudocode view and select BinaryLens.
 
+For a bottom-up run, the scheduler follows `caller → callee` edges in reverse: it recovers leaf callees first, applies their names/types/prototypes, then sends the caller with compact callee contracts in its context. A recursive component is processed through a deterministic cycle breaker and does not cause the run to stall.
+
 The plugin writes diagnostic output to `BinaryLensLog.txt` in IDA's current working directory. Check this file when a request fails or a model response cannot be parsed.
 
 ## Compatibility and limitations
@@ -122,6 +135,12 @@ The plugin writes diagnostic output to `BinaryLensLog.txt` in IDA's current work
 - Large binaries can still require many model requests in `Recover Entire Binary`; monitor `BinaryLensLog.txt` for progress and failures.
 - The local backend must be running before an analysis action is started.
 - Model output is applied to the IDB. Review AI-generated names, comments, and summaries before relying on them in a report.
+
+## Model input and applied output
+
+Each recovery request contains the current function's Hex-Rays pseudocode, caller/callee xrefs, a CFG/basic-block map, and—during bottom-up recovery—short summaries and prototypes of already recovered callees. It does not send the entire binary in one request.
+
+The model returns structured INI fields such as `name`, `prototype`, `summary`, `evidence`, `side_effects`, `failure_conditions`, `analyst_action`, API explanations, variable types, and CFG block comments. BinaryLens applies only parseable, confidence-checked fields and keeps existing user-defined types intact.
 
 ## Repository layout
 
