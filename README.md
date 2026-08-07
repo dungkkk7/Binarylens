@@ -27,6 +27,12 @@ BinaryLens uses one recovery pipeline and lets you choose how far it should trav
 
 All three recovery modes apply changes through IDA/Hex-Rays on the main thread. Existing user-defined types are preserved, and low-confidence prototypes/types are skipped instead of being forced into the IDB.
 
+### Struct and split-variable recovery
+
+Recovery extracts constant-offset object accesses such as `*(_DWORD *)(obj + 0x8)` and indexed accesses such as `*((_QWORD *)obj + 2)` as evidence. The model can group non-conflicting offsets into a struct candidate, infer field names/types, and bind a high-confidence pointer candidate back to a Hex-Rays local variable. Candidates with missing bindings, overlapping fields, or low confidence remain evidence and are not applied automatically.
+
+This conservative behavior is intentional for stack locals: three nearby locals are not merged merely because they are adjacent. They must share storage/data-flow evidence, and user-defined types are never overwritten.
+
 ## Evidence-grounded output
 
 The recovery prompt requires every explanation to cite concrete evidence from the function: an address, variable, comparison, constant, call target, buffer, return value, data flow, or caller/callee effect. Generic sentences such as “this function processes data” are rejected. If the model lacks proof, it must return `insufficient evidence` with low confidence.
@@ -148,6 +154,7 @@ The model returns structured INI fields such as `name`, `prototype`, `summary`, 
 src/                 Plugin source and AI prompts
 src/helper/          HTTP, JSON, persistence, logging, and Linux helpers
 src/plugin/          IDA actions and analysis workflows
+tests/               IDA-independent struct evidence and layout tests
 CMakeLists.txt       Linux build configuration
 ida-plugin.json      IDA plugin metadata
 imgs/showcase.gif    Feature preview

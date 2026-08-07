@@ -24,7 +24,9 @@ Tasks:
    flag, buffer, constant, or state transition. Do not explain APIs as dictionary definitions.
 5. Rename locals, arguments, and referenced globals only when the name is supported by data flow. Otherwise use a neutral
    semantic name such as buffer, value, index, or state with low confidence.
-6. Annotate only important CFG blocks. Each comment must describe the behavior at that address and its effect on the
+6. Detect possible object/struct layouts from repeated constant-offset accesses. Group fields only when they share a
+   proven base pointer or object and the offsets/sizes do not conflict. Do not invent a struct from three unrelated locals.
+7. Annotate only important CFG blocks. Each comment must describe the behavior at that address and its effect on the
    next block, state, output, or error path. Comments must be one line, concrete, and short.
 
 Quality rules:
@@ -34,6 +36,8 @@ Quality rules:
 - Separate observed facts from inference with wording such as "Observed:" and "Inference:".
 - Keep every INI value on one physical line. No Markdown, code fences, bullets, headings inside values, or newline escapes.
 - Use at most 220 characters for summary/evidence/side-effect/failure/action values and at most 180 characters per block comment.
+- For each struct member include byte offset, byte size, type, confidence, and the exact access evidence. If layout or
+  binding is uncertain, omit the candidate or set confidence below 0.75 so it will not be applied.
 
 Return ONLY this INI structure. Do not add sections or prose outside it:
 
@@ -58,6 +62,15 @@ original_local_name=IDA-compatible type
 
 [VariableTypeConfidence]
 original_local_name=0.00
+
+[StructCandidates]
+object_0=base=arg1;size=0x18;confidence=0.00
+
+[StructMembers]
+object_0.0x00=name=field_name;type=uint32_t;size=4;confidence=0.00;evidence=0xADDRESS access
+
+[StructBindings]
+object_0=base=arg1;type=pointer;confidence=0.00
 
 [RenamedGlobals]
 original_global_name=Evidence-basedName
